@@ -26,6 +26,7 @@ from pathlib import Path
 
 from .config import SETTINGS
 from .problem import Solution
+from .scripts import clean_env
 
 IS_MAC = sys.platform == "darwin"
 IS_ARM_MAC = IS_MAC and platform.machine() == "arm64"
@@ -280,7 +281,7 @@ def run_cmd(
         start = time.monotonic()
         try:
             proc = _RusagePopen(_wrap_with_limits(cmd, cpu_limit, memory_mb), stdin=fin, stdout=w_out,
-                                stderr=w_err, cwd=cwd, start_new_session=True)
+                                stderr=w_err, cwd=cwd, start_new_session=True, env=clean_env())
         except BaseException:
             os.close(r_out)
             os.close(r_err)

@@ -214,6 +214,35 @@ def helper_driver():
         assert "import failed" in str(exc)
 
 
+@test
+def isolation_of_foreign_code():
+    from hacker.scripts import sandbox_prefix
+    os.environ["HACK_TOKEN"] = "unit-test-secret"
+    try:
+        probe = TMP / "probe.py"
+        outside = ROOT / "selftest" / ".sandbox-probe"
+        probe.write_text(
+            "import os, socket\n"
+            "def tests():\n"
+            "    out = [os.environ.get('HACK_TOKEN', 'no-token')]\n"
+            "    try:\n        socket.create_connection(('1.1.1.1', 80), timeout=3).close(); out.append('net')\n"
+            "    except OSError:\n        out.append('no-net')\n"
+            f"    try:\n        open({str(outside)!r}, 'w').close(); out.append('write')\n"
+            "    except OSError:\n        out.append('no-write')\n"
+            "    return out\n")
+        got = [i.value.strip() for i in call(probe, "tests")]
+        eq(got[0], "no-token", "model-written code must not see the team key")
+        if sandbox_prefix():
+            eq(got[1:], ["no-net", "no-write"], "sandbox")
+        else:
+            print("      (no sandbox on this machine: only the environment is checked)")
+        r = run_cmd(["/usr/bin/env"], "", cpu_limit=1.0)
+        assert "unit-test-secret" not in r.stdout, "solutions must not see the team key"
+    finally:
+        os.environ.pop("HACK_TOKEN", None)
+        (ROOT / "selftest" / ".sandbox-probe").unlink(missing_ok=True)
+
+
 # ----------------------------------------------------------------------------- submission helpers
 
 @test

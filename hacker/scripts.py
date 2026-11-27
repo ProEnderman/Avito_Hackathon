@@ -1,9 +1,12 @@
 """Running LLM-written helper modules (validator / generator / checker / targeted tests) safely."""
 from __future__ import annotations
 
+import functools
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +14,53 @@ from pathlib import Path
 from .config import SETTINGS
 
 DRIVER = Path(__file__).with_name("_driver.py")
+_SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+
+
+def clean_env() -> dict[str, str]:
+    """Environment for code we did not write (model helpers, solutions): no secrets. HACK_TOKEN and the
+    other keys from .env live in os.environ of the orchestrator and must never reach that code."""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TMPDIR": tempfile.gettempdir()}
+    for key in ("LANG", "LC_ALL", "LC_CTYPE"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+
+def _sandbox_profile() -> str:
+    tmp = os.path.realpath(tempfile.gettempdir()).replace('"', "")
+    return ("(version 1)(allow default)(deny network*)(deny file-write*)"
+            f'(allow file-write* (literal "/dev/null") (literal "/dev/dtracehelper") (subpath "{tmp}"))')
+
+
+@functools.lru_cache(maxsize=1)
+def sandbox_prefix() -> tuple[str, ...]:
+    """Command prefix that isolates model-written code, or () if none works on this machine.
+    macOS: sandbox-exec, no network and no file writes outside the temp dir.
+    Linux: an unprivileged user + network namespace (no network), when the kernel allows it."""
+    cands: list[tuple[str, ...]] = []
+    if sys.platform == "darwin" and os.path.exists(_SANDBOX_EXEC):
+        cands.append((_SANDBOX_EXEC, "-p", _sandbox_profile()))
+    elif sys.platform.startswith("linux"):
+        cands.append(("unshare", "--user", "--map-root-user", "--net"))
+    for prefix in cands:
+        try:
+            r = subprocess.run([*prefix, sys.executable, "-I", "-c", "print('ok')"], capture_output=True,
+                               text=True, timeout=20, env=clean_env())
+            if r.returncode == 0 and r.stdout.strip() == "ok":
+                return prefix
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ()
+
+
+def sandbox_description() -> str:
+    prefix = sandbox_prefix()
+    if not prefix:
+        return "no sandbox available: model code runs without secrets and with resource limits only"
+    if prefix[0] == _SANDBOX_EXEC:
+        return "macOS sandbox-exec: no network, writes only to the temp dir, no secrets, resource limits"
+    return "Linux user+net namespace: no network, no secrets, resource limits"
 JOB_KEYS = {"gen": "jobs", "validate": "tests", "check": "cases"}  # modes made of independent jobs
 
 
@@ -50,11 +100,12 @@ def call(module: Path, mode: str, payload: dict | None = None, budget: float = 6
     timeout = budget + job + 30  # the driver stops on its own well before this; this is the last resort
     try:
         res = subprocess.run(
-            [sys.executable, "-I", str(DRIVER), str(module), mode],
-            input=json.dumps(dict(payload or {}, job_seconds=job, budget=budget)),
+            [*sandbox_prefix(), sys.executable, "-I", str(DRIVER), str(module), mode],
+            input=json.dumps(dict(payload or {}, job_seconds=job, budget=budget, cpu_seconds=timeout)),
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=clean_env(),
         )
         stdout = res.stdout
         cut = res.stderr.rfind("Timeout (")  # faulthandler stopped a job stuck in uninterruptible C code

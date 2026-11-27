@@ -72,6 +72,8 @@ def cmd_check(args) -> None:
             ok = False
             print(f"    compile error {name}: {err.splitlines()[0] if err else ''}")
     print(f"compiler: {SETTINGS.cxx} {SETTINGS.cxx_flags}; workers {SETTINGS.workers}; TLE factor {SETTINGS.tle_factor}")
+    from .scripts import sandbox_description
+    print(f"model-written code: {sandbox_description()}")
     if not args.no_llm:
         try:
             print(f"LLM {SETTINGS.llm_model} @ {SETTINGS.llm_base_url}: {LLM().ping()!r}")

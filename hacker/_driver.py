@@ -196,6 +196,26 @@ def run(path, mode, payload, emit):
     return {"fatal": f"unknown mode {mode}"}
 
 
+def _limit_resources(cpu_seconds):
+    """Hard limits for this process before any model-written code runs (it cannot raise them again)."""
+    try:
+        import resource
+    except ImportError:
+        return
+    limits = [(resource.RLIMIT_CPU, int(cpu_seconds) + 1), (resource.RLIMIT_FSIZE, 64 << 20),
+              (resource.RLIMIT_CORE, 0)]
+    if sys.platform.startswith("linux"):
+        limits.append((resource.RLIMIT_AS, 8 << 30))  # not enforced on macOS
+    for res, value in limits:
+        try:
+            _, hard = resource.getrlimit(res)
+            if hard != resource.RLIM_INFINITY:
+                value = min(value, hard)
+            resource.setrlimit(res, (value, value))
+        except (ValueError, OSError):
+            pass
+
+
 def main():
     real_out = os.fdopen(os.dup(1), "w")
     os.dup2(2, 1)
@@ -207,6 +227,7 @@ def main():
         real_out.flush()
     try:
         payload = json.loads(sys.stdin.read() or "{}")
+        _limit_resources(float(payload.get("cpu_seconds", 900)))
         sys.setrecursionlimit(10 ** 6)
         out = run(path, mode, payload, emit)
     except BaseException as exc:  # noqa: BLE001
