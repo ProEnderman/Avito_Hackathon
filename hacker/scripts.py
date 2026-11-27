@@ -51,16 +51,21 @@ def stage_dir() -> Path:
 
 
 def _stage(path: Path, name: str | None = None) -> Path:
+    """Copy into the stage dir; an existing copy is re-checked byte for byte before every use (the sandbox cannot
+    write there, and this also catches tampering when no sandbox is available)."""
     data = path.read_bytes()
     target = stage_dir() / (name or f"m{hashlib.sha1(data).hexdigest()[:20]}.py")
-    if not target.exists() or name:
-        tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, target)
+    try:
+        if target.read_bytes() == data:
+            return target
+    except OSError:
+        pass
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, target)
     return target
 
 
-@functools.lru_cache(maxsize=1)
 def _driver_path() -> Path:
     return _stage(DRIVER, "_driver.py")
 
@@ -85,6 +90,7 @@ def _macos_profile(stage: Path) -> str:
     denied = [root] + [f"{home}/{p}" for p in _HOME_SECRETS]
     profile = ("(version 1)(allow default)(deny network*)(deny file-write*)"
                f'(allow file-write* (literal "/dev/null") (literal "/dev/dtracehelper") (subpath "{tmp}"))'
+               f'(deny file-write* (subpath "{_real(stage)}"))'  # trusted copies: read-only for model code
                "(deny file-read* " + " ".join(f'(subpath "{d}")' for d in denied) + ")")
     back = [d for d in _python_dirs() if _inside(d, denied)] + [_real(stage)]  # e.g. a venv inside the project
     return profile + "(allow file-read* " + " ".join(f'(subpath "{d}")' for d in back) + ")"
@@ -100,7 +106,7 @@ def _bwrap_args(stage: Path) -> tuple[str, ...]:
     for d in _python_dirs():  # python itself may live in the hidden dirs (pyenv, a venv)
         if _inside(d, [home, root, "/tmp"]):
             args += ["--ro-bind", d, d]
-    return (*args, "--bind", str(stage), str(stage))
+    return (*args, "--ro-bind", str(stage), str(stage))  # trusted copies: read-only; scratch is the /tmp tmpfs
 
 
 _KIND = {"sandbox-exec": "macOS sandbox-exec: no network; the project dir and credential dirs are unreadable; "
