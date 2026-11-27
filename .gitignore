@@ -1,0 +1,23 @@
+# secrets
+.env
+.env.*
+!.env.example
+vendor/.secrets/
+
+# generated: builds, run logs, found tests and submission state
+build/
+runs/
+out/
+submission*.zip
+selftest/.out/
+selftest/.runs/
+selftest/.build/
+__pycache__/
+*.pyc
+*.orig
+*.rej
+
+# tools
+.claude/
+claude/
+.DS_Store

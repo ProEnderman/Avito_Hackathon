@@ -1,0 +1,391 @@
+"""Unit tests of the infrastructure (no model, no network except a local fake API on 127.0.0.1).
+
+    python3 selftest/unit.py            # exit code 0 = all passed
+
+Each test reproduces a failure mode found in the code review (see docs in README, "Самопроверка").
+"""
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from pathlib import Path
+
+os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from hacker.config import SETTINGS, parse_dotenv_line  # noqa: E402
+from hacker.judge import tokens_equal  # noqa: E402
+from hacker.llm import LLM, LLMError, LLMUnavailable, extract_json, extract_python, json_bool  # noqa: E402
+from hacker.problem import Solution  # noqa: E402
+from hacker.runner import COMPILE_NOTES, executable, run_cmd  # noqa: E402
+from hacker.scripts import ScriptError, call  # noqa: E402
+from hacker.strategies import Found, _answer_mutants, _input_mutants  # noqa: E402
+
+TMP = Path(tempfile.mkdtemp(prefix="hacker-unit-"))
+SETTINGS.build_dir = TMP / "build"
+TESTS = []
+
+
+def test(fn):
+    TESTS.append(fn)
+    return fn
+
+
+def eq(a, b, msg=""):
+    assert a == b, f"{msg} expected {b!r}, got {a!r}"
+
+
+# ----------------------------------------------------------------------------- comparison and parsing
+
+@test
+def tokens_comparison():
+    assert tokens_equal("0.5", "0.5000001")
+    assert not tokens_equal("0.5", "nan") and not tokens_equal("0.5", "-nan") and not tokens_equal("12.25", "NaN")
+    assert not tokens_equal("1", "1.0") and not tokens_equal("100000", "1e+05")
+    assert tokens_equal("3", "3.000000", allow_float=True)
+    assert not tokens_equal("333333333333333333", "3.333333333333333e+17", allow_float=False)
+    assert tokens_equal("YES", "yes") and not tokens_equal("abc", "ABC")
+
+
+@test
+def json_parsing():
+    eq(extract_json('For the sample\n```\n2\n```\n```json\n{"unique": true}\n```'), {"unique": True})
+    eq(json_bool('The statement mentions $a_{i}$. {"unique": false, "reason": "any"}', "unique"), False)
+    eq(json_bool('{"unique": "false"}', "unique"), False)
+    eq(json_bool('{"unique": false, "reason": "multiple answ', "unique"), False)  # truncated reply
+    eq(json_bool("I am not sure about {2}.", "unique"), None)
+    eq(json_bool('draft {"acceptable": true}\nfinal answer:\n{"acceptable": false}', "acceptable"), False)
+
+
+@test
+def python_extraction():
+    variants = [
+        "1. Code:\n   ```python\n   def gen(rng, size):\n       return '1'\n   ```\n",
+        "```python\r\ndef gen(rng, size):\r\n    return '1'\r\n```\r\n",
+        "```python\ndef gen(rng, size):\n    return '1'\n",
+        "``` python\ndef gen(rng, size):\n    return '1'\n```",
+        "```python gen.py\ndef gen(rng, size):\n    return '1'\n```",
+        "Here is the code:\ndef gen(rng, size):\n    return '1'\n",
+        "```python\ndef gen(rng, size):\n    return (\n```\nfixed:\n```python\ndef gen(rng, size):\n    return '1'\n```",
+    ]
+    for v in variants:
+        code = extract_python(v, "gen")
+        assert code is not None, v
+        compile(code, "x", "exec")
+
+
+@test
+def dotenv_lines():
+    eq(parse_dotenv_line("export HACK_TOKEN=abc"), ("HACK_TOKEN", "abc"))
+    eq(parse_dotenv_line("LLM_TIMEOUT=600  # seconds"), ("LLM_TIMEOUT", "600"))
+    eq(parse_dotenv_line('X="a # b"  # c'), ("X", "a # b"))
+    eq(parse_dotenv_line("# comment"), None)
+
+
+@test
+def mutants_and_ranking():
+    muts = _input_mutants("5\n-1 2 3 -10 4\n")
+    assert "5\n-1 2 3 -10\n" in muts and "0\n" in muts and "0\n0 0 0 0 0\n" in muts, muts
+    am = _answer_mutants("3\n1 2 3\n")
+    import re
+    assert "4\n1 2 3\n" in am and all(re.sub(r"\S+", "x", m) == "x\nx x x\n" for m in am), am  # layout kept
+    base = dict(problem="p", wrong="p-1", verdict="WA", strategy="s", detail="", confirmed=3, runs=3,
+                validated=True, size=100, found_at=1.0)
+    solid = Found(**base)
+    assert solid.solid and Found(**dict(base, size=10)).better_than(solid)
+    assert not Found(**dict(base, validated=False, size=1)).better_than(solid)
+    assert not Found(**dict(base, platform_risk="x", size=1)).better_than(solid)
+    unval_old = Found(**dict(base, validated=False))
+    assert not Found(**dict(base, validated=False, size=1)).better_than(unval_old)  # keep the earlier one
+    eq(Found.from_dict(dict(base, unknown_field=1)).size, 100)
+    from hacker.strategies import load_rejected, sha1
+    rej = TMP / "out-rej" / "x" / "rejected"
+    rej.mkdir(parents=True)
+    (rej / "x-1-1.json").write_text(json.dumps({"wrong": "x-1", "sha": "abc"}))
+    (rej / "x-2-1.json").write_text(json.dumps({"wrong": "x-2"}))  # old record without sha: use the .txt
+    (rej / "x-2-1.txt").write_text("1\n")
+    eq(load_rejected(TMP / "out-rej", "x"), {"x-1": {"abc"}, "x-2": {sha1("1\n")}}, "rejected tests")
+
+
+# ----------------------------------------------------------------------------- running solutions
+
+def _cpp(name: str, code: str) -> Solution:
+    path = TMP / f"{name}.cpp"
+    path.write_text(code)
+    return Solution(name, path, "cpp")
+
+
+@test
+def runner_verdicts():
+    flood = _cpp("flood", "#include <cstdio>\nint main(){static char b[65536];for(;;)fwrite(b,1,65536,stdout);}")
+    hog = _cpp("hog", "#include <vector>\nint main(){std::vector<char*> v;for(;;){char*p=new char[1<<20];"
+                      "for(int i=0;i<(1<<20);i+=4096)p[i]=1;v.push_back(p);}}")
+    rec = _cpp("rec", "#include <cstdio>\nint f(int d){volatile long long a[24];a[0]=d;return d?f(d-1)+(int)(a[0]&1):0;}"
+                      "int main(){int n;scanf(\"%d\",&n);printf(\"%d\\n\",f(n));}")
+    eq(run_cmd(executable(flood), "", cpu_limit=2.0).verdict, "OLE", "flood")
+    eq(run_cmd(executable(hog), "", cpu_limit=2.0, memory_mb=256).verdict, "MLE", "hog")
+    eq(run_cmd(executable(rec), "1000000\n", cpu_limit=2.0, memory_mb=512).verdict, "OK", "deep recursion")
+    eq(run_cmd([sys.executable, "-c", "while True: pass"], "", cpu_limit=1.0).verdict, "TLE", "busy loop")
+    eq(run_cmd(["/bin/sleep", "10"], "", cpu_limit=0.5).verdict, "WALL", "sleep")
+    eq(run_cmd([sys.executable, "-c", "import sys; sys.exit(3)"], "", cpu_limit=1.0).verdict, "RE", "exit 3")
+    r = run_cmd(["/bin/cat"], "hello\n", cpu_limit=1.0)
+    eq((r.verdict, r.stdout), ("OK", "hello\n"), "cat")
+
+
+@test
+def compile_fallbacks():
+    avx = _cpp("avx", '#pragma GCC target("avx2,bmi,popcnt")\n#include <bits/stdc++.h>\n'
+                      "int main(){long long a,b;std::cin>>a>>b;std::cout<<a+b<<\"\\n\";}")
+    c20 = _cpp("c20", "#include <bits/stdc++.h>\nint main(){std::map<int,int> m;m[1]=2;"
+                      "std::cout<<m.contains(1)<<std::popcount(7u)<<\"\\n\";}")
+    eq(run_cmd(executable(avx), "3 4\n", cpu_limit=1.0).stdout, "7\n", "avx")
+    eq(run_cmd(executable(c20), "", cpu_limit=1.0).stdout, "13\n", "c++20")
+    assert "avx" in COMPILE_NOTES and "c20" in COMPILE_NOTES
+
+
+# ----------------------------------------------------------------------------- helper driver
+
+@test
+def helper_driver():
+    mod = TMP / "helper.py"
+    mod.write_text(
+        "from __future__ import annotations\nimport random\nfrom dataclasses import dataclass\n"
+        "print('module level noise')\n"
+        "@dataclass\nclass P:\n    x: int\n"
+        "def gen(rng, size):\n"
+        "    print('debug')\n"
+        "    if size == 'hang':\n        while True: pass\n"
+        "    if size == 'bytes': return b'2\\n1 2\\n'\n"
+        "    if size == 'nested': return [[2], [1, 2]]\n"
+        "    return str(random.randint(1, 10**9))\n"
+        "def validate(inp):\n"
+        "    if inp.startswith('deep'):\n"
+        "        def f(d): return 0 if d == 0 else 1 + f(d - 1)\n"
+        "        f(200000); return\n"
+        "    if inp.startswith('false'): return False\n"
+        "    assert int(inp.split()[0]) >= 1\n"
+        "def tests():\n    return '3\\n1 2 3\\n'\n")
+    items = call(mod, "gen", {"jobs": [[1, "tiny"], [2, "tiny"], [1, "bytes"], [1, "nested"]]})
+    eq([i.value for i in items[2:]], ["2\n1 2\n", "2\n1 2\n"], "bytes/nested")
+    assert items[0].value != items[1].value, "global random must be reseeded per job"
+    t0 = time.monotonic()
+    items = call(mod, "gen", {"jobs": [[1, "hang"], [2, "tiny"]]}, job_seconds=1.0)
+    assert items[0].infra and items[1].value and time.monotonic() - t0 < 10, items
+    v = call(mod, "validate", {"tests": ["0\n", "3\n", "false\n", "deep\n", "abc"]})
+    eq([(i.error is None, i.infra) for i in v], [(False, False), (True, False), (False, False), (True, False),
+                                                 (False, False)], "validate")
+    eq([i.value for i in call(mod, "tests")], ["3\n1 2 3\n"], "tests() returning a str")
+    # A bare `except:` swallows the injected JobTimeout: the job is still over its limit, never a verdict.
+    swallow = TMP / "swallow.py"
+    swallow.write_text(
+        "def check(inp, expected, got):\n"
+        "    if got == expected: return True\n"
+        "    try:\n        x = 0\n        while True: x += 1\n    except:\n        return False\n"
+        "def validate(inp):\n"
+        "    try:\n        x = 0\n        while True: x += 1\n    except:\n        raise AssertionError('invalid')\n")
+    c = call(swallow, "check", {"cases": [{"inp": "1", "expected": "1", "got": "1"},
+                                          {"inp": "1", "expected": "1", "got": "2"}]}, job_seconds=0.5)
+    eq([(i.value, i.infra) for i in c], [(True, False), (None, True)], "swallowed timeout in check")
+    eq([i.infra for i in call(swallow, "validate", {"tests": ["x"]}, job_seconds=0.5)], [True],
+       "swallowed timeout in validate")
+    # A job stuck in C code that holds the GIL: only that job is lost, the rest of the batch is kept/re-run.
+    stuck = TMP / "stuck.py"
+    stuck.write_text("import re\ndef validate(inp):\n    if inp.startswith('re'):\n"
+                     "        re.fullmatch(r'(\\d+ ?)+', '1' * 40 + 'x')\n    assert int(inp.split()[0]) >= 1\n")
+    t0 = time.monotonic()
+    v = call(stuck, "validate", {"tests": ["3\n", "re\n", "0\n", "5\n"], "hard_extra": 1.0}, job_seconds=0.5,
+             budget=30)
+    eq([(i.error is None, i.infra) for i in v], [(True, False), (False, True), (False, False), (True, False)],
+       "GIL-holding job")
+    assert time.monotonic() - t0 < 10, time.monotonic() - t0
+    bad = TMP / "bad.py"
+    bad.write_text("def validate(inp:\n    pass\n")
+    try:
+        call(bad, "validate", {"tests": ["x"]})
+        raise AssertionError("syntax error not reported")
+    except ScriptError as exc:
+        assert "import failed" in str(exc)
+
+
+# ----------------------------------------------------------------------------- submission helpers
+
+@test
+def submission_packaging():
+    from hacker import submit
+    SETTINGS.out_dir = TMP / "out"
+    meta = dict(problem="9", verdict="TLE", strategy="s", detail="", confirmed=3, runs=3, validated=True,
+                found_at=1.0)
+    big = ("1000000000 " * 3000).encode()
+    for pair, data, extra in (("9-1", big, {}), ("9-2", b"2\n1 2\n", {"confirmed": 1}), ("7-3", b"5\n", {})):
+        d = SETTINGS.out_dir / pair.split("-")[0]
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{pair}.txt").write_bytes(data)
+        import hashlib
+        (d / f"{pair}.json").write_text(json.dumps(dict(meta, wrong=pair, size=len(data),
+                                                        sha=hashlib.sha1(data).hexdigest(), **extra)))
+    eq([i["pair"] for i in submit.collect()], ["7-3", "9-1"], "solid only")
+    eq([i["pair"] for i in submit.collect(True, only={"9"})], ["9-1", "9-2"], "filter by problem")
+    eq([i["pair"] for i in submit.collect(True, pairs={"9-2"})], ["9-2"], "filter by pair")
+    old = SETTINGS.submit_max_bytes
+    SETTINGS.submit_max_bytes = 10_000
+    try:
+        lone = submit.collect(pairs={"9-1"})
+        up1, _ = submit._build_uploads(lone, TMP / "up")
+        up2, _ = submit._build_uploads(lone, TMP / "up")
+        assert up1[0][0].suffix == ".zip", "a lone test over the limit must be zipped"
+        eq(up1[0][2], up2[0][2], "deterministic zip")
+        eq(submit._key(up1[0][0].name, up1[0][2]), submit._key(up2[0][0].name, up2[0][2]), "stable idempotency key")
+        assert submit._key("3-1.in", b"1\n") != submit._key("7-2.in", b"1\n"), "key must include the file name"
+        import uuid as _uuid
+        eq(_uuid.UUID(submit._key("3-1.in", b"1\n")).version, 4, "well-formed UUIDv4 key")
+    finally:
+        SETTINGS.submit_max_bytes = old
+    assert submit.is_transient({"error": {"code": "CLIENT_ERROR", "returncode": 1}})
+    assert not submit.is_transient({"error": {"code": "CLIENT_ERROR", "returncode": 2}})
+    assert submit.is_transient({"error": {"code": "HTTP_ERROR", "http_status": 504}})
+    assert not submit.is_transient({"error": {"code": "HTTP_ERROR", "http_status": 400}})
+    # client.py passes a JSON error body through without http_status: such answers must not retire a test
+    for resp in ({"error": {"code": "RATE_LIMITED", "message": "Too many submissions, retry later"}},
+                 {"error": {"code": "UNAVAILABLE", "message": "Service temporarily unavailable"}},
+                 {"error": {"code": "STAGE_NOT_ACTIVE", "message": "Submissions are paused"}},
+                 {"detail": "Invalid token"}, {"error": {"code": "NO_CLIENT", "message": "x"}},
+                 {"error": {"code": "CLIENT_ERROR", "returncode": 2, "message": "Set HACK_TOKEN"}}):
+        assert not submit.about_test(resp), resp
+    assert submit.about_test({"error": {"code": "INVALID_FILE_NAME", "message": "unknown problem 99"}})
+    assert submit.about_test({"error": {"code": "HTTP_ERROR", "http_status": 400}})
+
+
+# ----------------------------------------------------------------------------- LLM client vs a fake API
+
+class _FakeAPI:
+    def __init__(self):
+        self.plan: list = []
+        self.requests = 0
+        api = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                api.requests += 1
+                step = api.plan.pop(0) if api.plan else ("ok", "default")
+                if step[0] == "incomplete":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "5000")
+                    self.end_headers()
+                    self.wfile.write(b'{"choices": [')
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                if step[0] == "ok":
+                    body = {"choices": [{"message": {"content": step[1]}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": step[2] if len(step) > 2 else 10,
+                                      "completion_tokens": step[3] if len(step) > 3 else 5}}
+                    code, headers = 200, {}
+                    if len(step) > 4:
+                        time.sleep(step[4])
+                elif step[0] == "json":
+                    code, body, headers = 200, step[1], {}
+                else:
+                    _, code, body, headers = step
+                raw = json.dumps(body).encode()
+                self.send_response(code)
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        SETTINGS.llm_base_url = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
+        SETTINGS.llm_api_key = "test-key"
+        SETTINGS.llm_timeout = 5
+
+    def run(self, plan, **kw):
+        self.plan, self.requests = list(plan), 0
+        llm = LLM()
+        llm.backoff_scale = 0.001
+        try:
+            return llm, llm.chat([{"role": "user", "content": "hi"}], kind="t", **kw), None
+        except LLMError as exc:
+            return llm, None, exc
+
+
+@test
+def llm_client_errors():
+    api = _FakeAPI()
+    llm, reply, err = api.run([("incomplete",), ("ok", "hello")])
+    eq((reply, api.requests), ("hello", 2), "IncompleteRead is retried")
+    llm, reply, err = api.run([("status", 504, {"error": "gateway"}, {})] * 6)
+    assert isinstance(err, LLMError) and api.requests == 2, (err, api.requests)  # at most 2 charged failures
+    llm, reply, err = api.run([("status", 429, {"detail": "Rate limit exceeded: 10 per 1 minute"}, {"Retry-After": "0"}),
+                               ("ok", "after rate limit")])
+    eq((reply, llm.disabled), ("after rate limit", None), "rate limit is not fatal")
+    t0 = time.monotonic()
+    llm, reply, err = api.run([("status", 503, {"detail": "API paused"}, {"Retry-After": "1"}), ("ok", "resumed")])
+    eq((reply, llm.disabled), ("resumed", None), "pause is waited out")
+    assert time.monotonic() - t0 >= 0.9
+    llm, reply, err = api.run([("json", {"choices": None}), ("ok", "fine")])
+    eq(reply, "fine", "malformed response is retried")
+    llm, reply, err = api.run([("status", 400, {"error": "maximum context length exceeded"}, {})])
+    assert isinstance(err, LLMError) and "too long" in str(err) and api.requests == 1
+    llm, reply, err = api.run([("status", 401, {"error": "bad key"}, {})])
+    assert isinstance(err, LLMUnavailable) and llm.disabled
+    try:
+        llm.chat([{"role": "user", "content": "x"}], kind="t")
+        raise AssertionError("a disabled client must refuse")
+    except LLMUnavailable:
+        pass
+
+
+@test
+def llm_token_budget():
+    api = _FakeAPI()
+    old = SETTINGS.llm_token_budget
+    SETTINGS.llm_token_budget = 2500
+    try:
+        api.plan = [("ok", "x", 1000, 200, 0.3)] * 12
+        api.requests = 0
+        llm = LLM()
+        results = []
+
+        def worker():
+            try:
+                results.append(llm.chat([{"role": "user", "content": "hi"}], kind="t", max_tokens=1000))
+            except LLMError:
+                pass
+        ths = [threading.Thread(target=worker) for _ in range(8)]
+        [t.start() for t in ths]
+        [t.join() for t in ths]
+        assert llm.total_tokens <= 2500, (llm.total_tokens, len(results))
+    finally:
+        SETTINGS.llm_token_budget = old
+
+
+def main() -> int:
+    failed = 0
+    for fn in TESTS:
+        t0 = time.monotonic()
+        try:
+            fn()
+            print(f"ok    {fn.__name__} ({time.monotonic() - t0:.1f}s)")
+        except Exception:  # noqa: BLE001
+            failed += 1
+            print(f"FAIL  {fn.__name__}\n{traceback.format_exc()}")
+    print(f"\n{len(TESTS) - failed}/{len(TESTS)} unit tests passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

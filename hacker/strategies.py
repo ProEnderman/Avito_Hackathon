@@ -1,0 +1,949 @@
+"""Search strategies. Qwen writes helper code (validator, checker, generators, targeted tests);
+this module verifies that code and runs it. Nothing here is specific to a particular problem."""
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import itertools
+import json
+import os
+import random
+import re
+import shutil
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+from typing import Callable
+
+from . import prompts
+from .config import SETTINGS
+from .judge import Judge, Outcome, tokens_equal, validator_failed
+from .llm import LLM, LLMError, extract_json, extract_python, json_bool
+from .problem import Problem, Solution
+from .scripts import ScriptError, call, write_module
+
+STOP = threading.Event()  # set on Ctrl+C: every loop stops at its next check
+
+
+class HelperInfraError(Exception):
+    """The validator (not the code being checked) failed: never blame the model's other code for it."""
+
+
+class SoftError(str):
+    """A probe question for the model, not a defect: code that only got this far is kept as a fallback."""
+
+
+MAX_ADJUDICATIONS = 3  # LLM adjudication calls per wrong solution and run
+
+
+def sha1(text: str) -> str:
+    return hashlib.sha1(text.encode()).hexdigest()
+
+
+def atomic_write(path: Path, data: str | bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_bytes(data if isinstance(data, bytes) else data.encode())
+    os.replace(tmp, path)
+
+
+@dataclass
+class Found:
+    problem: str
+    wrong: str
+    verdict: str
+    strategy: str
+    detail: str
+    confirmed: int
+    runs: int
+    validated: bool
+    size: int
+    found_at: float
+    sha: str = ""             # sha1 of the test file (lets readers detect a file being rewritten)
+    platform_risk: str = ""   # why the local verdict may not reproduce on an x86-64 Linux judge
+    disputed: str = ""        # the model judged the "wrong" output acceptable: the checker may be too strict
+    uncertain: str = ""       # WA although it is unknown whether the answer is unique (no checker)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Found":
+        names = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in names})
+
+    @property
+    def reproducible(self) -> bool:
+        return self.runs > 0 and self.confirmed == self.runs
+
+    @property
+    def clean(self) -> bool:
+        return not (self.platform_risk or self.disputed or self.uncertain)
+
+    @property
+    def solid(self) -> bool:
+        """Safe to submit automatically."""
+        return self.validated and self.reproducible and self.clean
+
+    def rank(self) -> tuple:
+        # Smaller tests win only between validated candidates; otherwise the earlier record is kept.
+        return (self.validated, self.clean, self.confirmed / max(1, self.runs), -self.size if self.validated else 0)
+
+    def better_than(self, other: "Found | None") -> bool:
+        return other is None or self.rank() > other.rank()
+
+    def flag(self) -> str:
+        """Short marker for tables: '' solid, '?' not reproducible/unvalidated, '~' platform, '!' disputed,
+        'u' uniqueness unknown."""
+        if self.solid:
+            return ""
+        if not self.reproducible or not self.validated:
+            return "?"
+        return "~" if self.platform_risk else "!" if self.disputed else "u"
+
+
+def load_found(out_dir: Path, pid: str) -> dict[str, Found]:
+    found = {}
+    for meta in (out_dir / pid).glob("*.json"):
+        try:
+            data = json.loads(meta.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and "wrong" in data:
+                found[meta.stem] = Found.from_dict(data)
+        except (OSError, TypeError, ValueError):
+            pass
+    return found
+
+
+def load_rejected(out_dir: Path, pid: str) -> dict[str, set[str]]:
+    """sha1 of the tests the official judge did not accept (archived by `reject`), per wrong solution."""
+    rejected: dict[str, set[str]] = {}
+    for meta in (out_dir / pid / "rejected").glob("*.json"):
+        try:
+            data = json.loads(meta.read_text(encoding="utf-8"))
+            sha = data.get("sha") or sha1(meta.with_suffix(".txt").read_text(encoding="utf-8"))
+            rejected.setdefault(str(data["wrong"]), set()).add(sha)
+        except (OSError, TypeError, ValueError, KeyError, AttributeError):
+            pass
+    return rejected
+
+
+class Context:
+    def __init__(self, problem: Problem, judge: Judge, llm: LLM, work: Path, out: Path,
+                 force: bool = False, fresh_assets: bool = False):
+        self.p, self.judge, self.llm, self.work, self.out = problem, judge, llm, work, out
+        self.found: dict[str, Found] = {}   # best known record per wrong solution (disk + this run)
+        self.redo = force                   # re-attack pairs broken in earlier runs
+        self.fresh_assets = fresh_assets    # ignore cached validator/checker/generators and saved history
+        self.started = time.time()
+        self.refound: set[str] = set()
+        self.validator_evidence: tuple[str, str] | None = None
+        self.validator_repaired = False
+        # Set by the orchestrator once this run has tried (and possibly failed) to get a validator / checker.
+        self.validator_settled = False
+        self.checker_settled = False
+        self._adjudged: dict[str, bool | None] = {}
+        self._asked: dict[str, int] = {}    # adjudication calls per wrong solution
+        self.disputes = 0                   # acceptable=true verdicts of the model in this run
+        self.wa_doubt = ""                  # why WA verdicts are not certain (set with judge.wa_certain=False)
+        self.rejected = load_rejected(out, problem.id)  # tests the official judge did not accept: never again
+        self._lock = threading.Lock()
+        self._repair_lock = threading.Lock()
+        self._events = work / "events.jsonl"
+        work.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def pdir(self) -> Path:
+        return self.out / self.p.id
+
+    # ------------------------------------------------------------- bookkeeping
+    def event(self, name: str, **data) -> None:
+        line = json.dumps({"t": round(time.time(), 2), "problem": self.p.id, "event": name, **data},
+                          ensure_ascii=False, default=str)
+        with self._lock:
+            with self._events.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+
+    def log(self, msg: str) -> None:
+        print(f"[{time.strftime('%H:%M:%S')}] [{self.p.id}] {msg}", flush=True)
+
+    def _done(self, name: str) -> bool:  # caller holds self._lock
+        f = self.found.get(name)
+        if f is None or not f.reproducible:
+            return False
+        if self.redo and f.found_at < self.started and name not in self.refound:
+            return False
+        if f.solid or f.platform_risk:
+            return True
+        # Nothing better can come out of this run only once it has FAILED to get a validator (unvalidated
+        # find) or a checker / uniqueness answer (uncertain WA) — never at startup. A disputed WA is searched further.
+        if not f.validated:
+            return self.validator_settled and self.judge.validator is None
+        if f.uncertain:
+            return self.checker_settled and not self.judge.wa_certain
+        return False
+
+    def done(self, name: str) -> bool:
+        with self._lock:
+            return self._done(name)
+
+    def remaining(self) -> list[Solution]:
+        with self._lock:
+            return [w for w in self.p.wrongs if w.name in self.judge.wrong_cmds and not self._done(w.name)]
+
+    def is_rejected(self, wrong: Solution, test: str) -> bool:
+        """The official judge did not accept this very test for this pair (`reject` command)."""
+        return bool(self.rejected.get(wrong.name)) and sha1(test) in self.rejected[wrong.name]
+
+    def record(self, wrong: Solution, test: str, outcome: Outcome, strategy: str, trusted: bool = False) -> bool:
+        uncertain = ((self.wa_doubt or "it is unknown whether the answer is unique and there is no checker")
+                     if outcome.verdict == "WA" and not self.judge.wa_certain else "")
+        cand = Found(
+            problem=self.p.id, wrong=wrong.name, verdict=outcome.verdict, strategy=strategy,
+            detail=outcome.detail[:2000], confirmed=outcome.confirmed, runs=outcome.runs,
+            validated=trusted or self.judge.validator is not None, size=len(test), found_at=time.time(),
+            sha=sha1(test), platform_risk=self.judge.platform_risk(wrong, outcome.verdict),
+            disputed=outcome.disputed, uncertain=uncertain,
+        )
+        if self.is_rejected(wrong, test):
+            self.event("rejected_test_refound", wrong=wrong.name, strategy=strategy)
+            return False
+        with self._lock:
+            prev = self.found.get(wrong.name)
+            # --force: re-broken as reliably as the stored record (size does not matter here)
+            if cand.reproducible and (prev is None or cand.rank()[:3] >= prev.rank()[:3]):
+                self.refound.add(wrong.name)
+            if not cand.better_than(prev):
+                return False
+            self.found[wrong.name] = cand
+            atomic_write(self.pdir / f"{wrong.name}.txt", test)  # test first: readers check its sha
+            atomic_write(self.pdir / f"{wrong.name}.json", json.dumps(asdict(cand), ensure_ascii=False, indent=1))
+        self.event("found", wrong=wrong.name, strategy=strategy, verdict=cand.verdict,
+                   confirmed=f"{cand.confirmed}/{cand.runs}", size=cand.size, validated=cand.validated,
+                   platform_risk=cand.platform_risk, disputed=cand.disputed, uncertain=cand.uncertain)
+        note = "" if cand.solid else f" [not auto-submitted: {cand.platform_risk or cand.disputed or cand.uncertain or ('unvalidated' if not cand.validated else 'not reproducible')}]"
+        self.log(f"BROKE {wrong.name}: {cand.verdict} via {strategy} "
+                 f"(confirmed {cand.confirmed}/{cand.runs}, {cand.size} bytes){note}")
+        return True
+
+    def try_break(self, wrong: Solution, test: str, strategy: str, already_valid: bool = False,
+                  trusted: bool = False) -> Outcome:
+        if self.is_rejected(wrong, test):
+            return Outcome("PASSED", detail="the official judge did not accept this test for this pair")
+        outcome = self.judge.evaluate(wrong, test, already_valid=already_valid)
+        if outcome.broken:
+            outcome = self.judge.confirm(wrong, test, outcome)
+            if outcome.confirmed > 0:
+                self.adjudicate(wrong, test, outcome)
+                self.record(wrong, test, outcome, strategy, trusted=trusted)
+        return outcome
+
+    def adjudicate(self, wrong: Solution, test: str, o: Outcome) -> None:
+        """Multi-answer problems: before a WA becomes solid, ask the model whether the output is acceptable
+        after all (guards against an over-strict checker). Only for small tests the model can verify."""
+        if o.verdict != "WA" or self.judge.checker is None or o.confirmed < o.runs or self.done(wrong.name):
+            return
+        key = sha1(test + "\0" + o.got)
+        verdict = self._adjudged.get(key)
+        if key not in self._adjudged and len(test) <= 3000 and len(o.got) <= 3000:
+            with self._lock:  # bounded: a disputed pair stays open, and every new small WA would cost a call
+                ask = self._asked.get(wrong.name, 0) < MAX_ADJUDICATIONS
+                if ask:
+                    self._asked[wrong.name] = self._asked.get(wrong.name, 0) + 1
+            if ask:
+                try:
+                    text = self.llm.chat(prompts.msgs(prompts.adjudicate(
+                        self.p, test, self.judge.expected(test).stdout, o.got)),
+                        kind="adjudicate", tag=self.p.id, temperature=0.0, max_tokens=800)
+                    verdict = json_bool(text, "acceptable")
+                except LLMError as exc:
+                    self.event("llm_error", kind="adjudicate", error=str(exc)[:300])
+                self._adjudged[key] = verdict
+                if verdict is True:
+                    with self._lock:
+                        self.disputes += 1
+                self.event("adjudicate", wrong=wrong.name, acceptable=verdict)
+        if verdict is True:
+            o.disputed = "the model considers this output acceptable (the checker may be too strict)"
+        elif verdict is None and self.checker_disputed():
+            # Too large / over budget / no answer: once the model has called this checker too strict, an
+            # un-adjudicated WA must not outrank the dispute and get auto-submitted.
+            o.disputed = "not adjudicated, and the model judged another WA of this checker acceptable"
+
+    def checker_disputed(self) -> bool:
+        with self._lock:
+            return self.disputes > 0 or any(f.verdict == "WA" and f.disputed for f in self.found.values())
+
+    # ------------------------------------------------------------- LLM helpers
+    def _asset_cache(self, kind: str, prompt: str) -> Path:
+        key = hashlib.sha1(f"{prompts.PROMPTS_VERSION}\0{kind}\0{prompt}".encode()).hexdigest()[:16]
+        return self.pdir / "assets" / f"{kind}-{key}.py"
+
+    def ask_code(
+        self,
+        kind: str,
+        prompt: str,
+        required: str,
+        check: Callable[[Path], str | None],
+        fix: Callable[[str], str],
+        temperature: float | None = None,
+        cache: bool = False,
+        cache_check: Callable[[Path], str | None] | None = None,
+    ) -> Path | None:
+        """Ask Qwen for code defining `required`; run `check` on it; feed errors back up to N times.
+        With cache=True a verified module is stored in out/<pid>/assets and reused by later runs."""
+        cached = self._asset_cache(kind, prompt) if cache else None
+        if cached is not None and cached.exists() and not self.fresh_assets:
+            try:
+                err = (cache_check or check)(cached)
+            except (ScriptError, HelperInfraError) as exc:
+                err = str(exc)
+            if err is None:
+                self.event("asset_cached", kind=kind, path=str(cached))
+                return cached
+            self.event("asset_cache_stale", kind=kind, error=err[:300])
+        base = prompts.msgs(prompt)
+        last: list[dict] = []  # only the latest exchange is re-sent: bounded prompts
+        fallback: Path | None = None  # passed every mandatory check; only a probe question was left open
+
+        def keep_fallback() -> Path | None:
+            if fallback is None:
+                return None
+            self.event("asset_ok", kind=kind, attempt="fallback: passed the checks, probe left unresolved")
+            if cached is not None:
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(fallback, cached)
+            return fallback
+
+        for attempt in range(SETTINGS.repair_attempts + 1):
+            if STOP.is_set():
+                return keep_fallback()
+            try:
+                text = self.llm.chat(base + last, kind=kind, tag=self.p.id, temperature=temperature)
+            except LLMError as exc:
+                self.event("llm_error", kind=kind, error=str(exc)[:500])
+                self.log(f"LLM error ({kind}): {exc}")
+                return keep_fallback()
+            code = extract_python(text, required)
+            if code is None and getattr(text, "truncated", False):
+                err = "answer cut off at max_tokens"
+                reply = "[the answer was cut off at the length limit]"
+                ask = ("Your answer was cut off at the length limit. Answer again with ONLY the complete "
+                       f"```python block defining `{required}`, no explanations, and keep the code compact.")
+            else:
+                if code is None:
+                    err = f"no ```python block defining `{required}(...)` found in your answer"
+                else:
+                    path = write_module(self.work / f"{kind}-{attempt}.py", code)
+                    try:
+                        err = check(path)
+                    except HelperInfraError as exc:
+                        self.event("validator_failed", kind=kind, error=str(exc)[:1500])
+                        self.log(f"{kind}: cannot be checked, the validator fails: {str(exc)[:200]}")
+                        return None
+                    except ScriptError as exc:
+                        err = str(exc)
+                    if err is None:
+                        self.event("asset_ok", kind=kind, attempt=attempt)
+                        if cached is not None:
+                            cached.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copyfile(path, cached)
+                        return path
+                    if isinstance(err, SoftError):
+                        fallback = path
+                reply = f"```python\n{code}\n```" if code else str(text)[-3000:]
+                ask = fix(_cap(err))
+            self.event("asset_retry", kind=kind, attempt=attempt, error=err[:1500])
+            last = [{"role": "assistant", "content": reply}, {"role": "user", "content": ask}]
+        if fallback is not None:
+            return keep_fallback()
+        self.event("asset_failed", kind=kind)
+        return None
+
+    # ------------------------------------------------------------- validator health
+    def note_validator_failure(self, test: str, err: str) -> None:
+        if self.validator_evidence is None and "skipped:" not in err and "timed out after" not in err:
+            self.validator_evidence = (test, err)
+
+    # ------------------------------------------------------------- targeted history (persists across runs)
+    def _history_path(self, name: str) -> Path:
+        return self.pdir / "history" / f"{name}.json"
+
+    def load_history(self, name: str) -> dict:
+        default = {"round": 0, "history": [], "tried": []}
+        path = self._history_path(name)
+        if self.fresh_assets or not path.exists():
+            return default
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return {"round": int(data["round"]), "history": list(data["history"]), "tried": list(data["tried"])}
+        except (OSError, ValueError, KeyError, TypeError):
+            return default
+
+    def save_history(self, name: str, rnd: int, history: list[str], tried: list[str]) -> None:
+        atomic_write(self._history_path(name), json.dumps(
+            {"round": rnd, "history": history[-40:], "tried": tried[-2000:]}, ensure_ascii=False, indent=1))
+
+
+def _cap(err: str, limit: int = 4000) -> str:
+    return err if len(err) <= limit else err[:limit] + f"\n... ({len(err) - limit} more characters omitted)"
+
+
+def _head(test: str, n: int = 160) -> str:
+    head = test.strip().replace("\n", " | ")
+    return head if len(head) <= n else head[:n] + f"... ({len(test)} bytes)"
+
+
+# ============================================================================ samples and assets
+
+def _good_samples(ctx: Context) -> list[tuple[str, str]]:
+    """Statement samples the reference handles (a sample the reference fails on was probably mis-parsed)."""
+    return [(i, o) for i, o in ctx.p.samples if ctx.judge.expected(i).ok]
+
+
+def samples(ctx: Context) -> None:
+    """Statement samples are valid by definition: sanity-check the reference, then try every wrong."""
+    for k, (inp, out) in enumerate(ctx.p.samples, 1):
+        if STOP.is_set():
+            return
+        exp = ctx.judge.expected(inp)
+        agrees = exp.ok and tokens_equal(out, exp.stdout, ctx.judge.float_output)
+        if not agrees:
+            ctx.event("sample_mismatch", sample=k, verdict=exp.verdict, note="multi-answer problem or bad parse")
+        # Trust the parse only if the reference agrees with it (or a checker exists for multi-answer problems).
+        trusted = exp.ok and (agrees or ctx.judge.checker is not None)
+        for w in ctx.remaining():
+            ctx.try_break(w, inp, "samples", already_valid=trusted, trusted=trusted)
+
+
+_INT_TOKEN = re.compile(r"(?<![\w.+-])-?\d+(?![\w.])")
+
+
+def _input_mutants(inp: str) -> list[str]:
+    """Generic near-misses of a valid input; a strict validator usually rejects all of them."""
+    lines = inp.rstrip("\n").split("\n")
+    out = []
+    nonempty = [k for k, line in enumerate(lines) if line.split()]
+    if nonempty:
+        last = nonempty[-1]
+        toks = lines[last].split()
+        dropped = lines[:last] + ([" ".join(toks[:-1])] if len(toks) > 1 else []) + lines[last + 1:]
+        out.append("\n".join(dropped) + "\n")
+        out.append("\n".join(lines[:last] + [lines[last].rstrip() + " 1"] + lines[last + 1:]) + "\n")
+    out.append(_INT_TOKEN.sub("0", lines[0]) + "\n")
+    for v in ("0", "-1", str(10 ** 18)):
+        out.append(_INT_TOKEN.sub(v, inp))
+    uniq: list[str] = []
+    for m in out:
+        if m.strip() and m != inp and m not in uniq:
+            uniq.append(m)
+    return uniq
+
+
+def _answer_mutants(out: str, limit: int = 12) -> list[str]:
+    """Format-preserving wrong answers: one integer changed by +-1, or two neighbouring tokens swapped."""
+    spans = [(m.start(), m.end(), m.group()) for m in re.finditer(r"\S+", out)][:200]
+
+    def put(repl: dict[int, str]) -> str:
+        parts, pos = [], 0
+        for k, (a, b, _) in enumerate(spans):
+            if k in repl:
+                parts += [out[pos:a], repl[k]]
+                pos = b
+        parts.append(out[pos:])
+        return "".join(parts)
+
+    res = []
+    for k in [k for k, (_, _, t) in enumerate(spans) if re.fullmatch(r"-?\d+", t)][:5]:
+        for d in (1, -1):
+            res.append(put({k: str(int(spans[k][2]) + d)}))
+    for k in range(min(len(spans) - 1, 4)):
+        if spans[k][2] != spans[k + 1][2]:
+            res.append(put({k: spans[k + 1][2], k + 1: spans[k][2]}))
+    return [m for m in dict.fromkeys(res) if m.split() != out.split()][:limit]
+
+
+def _validator_basic(ctx: Context, path: Path) -> str | None:
+    inputs = [i for i, _ in _good_samples(ctx)]
+    items = call(path, "validate", {"tests": inputs + [""]}, budget=60)
+    for k, it in enumerate(items[:-1]):
+        if it.error is not None:
+            return f"it rejects official sample #{k + 1}:\n{inputs[k][:1000]}\nerror: {it.error}"
+    if items[-1].error is None:
+        return "it accepts an EMPTY input; it must raise AssertionError on every invalid input"
+    return None
+
+
+def build_validator(ctx: Context) -> bool:
+    state = {"probed": False}
+
+    def check(path: Path) -> str | None:
+        err = _validator_basic(ctx, path)
+        if err or state["probed"]:
+            return err
+        state["probed"] = True  # the probe is a question, asked once: mutants may be legitimately valid
+        muts = [m for i, _ in _good_samples(ctx) for m in _input_mutants(i)][:24]
+        if not muts:
+            return None
+        items = call(path, "validate", {"tests": muts}, budget=60)
+        accepted = [m for m, it in zip(muts, items) if it.error is None]
+        ctx.event("validator_probe", accepted=len(accepted), total=len(muts))
+        return SoftError(prompts.validator_probe(accepted)) if accepted else None
+
+    def fix(err: str) -> str:
+        return err if err.startswith(prompts.PROBE_MARK) else prompts.validator_fix(err)
+
+    path = ctx.ask_code("validator", prompts.validator(ctx.p), "validate", check, fix, temperature=0.2,
+                        cache=True, cache_check=lambda p: _validator_basic(ctx, p))
+    ctx.judge.validator = path
+    if path is None:
+        ctx.log("WARNING: no validator — tests will be marked unvalidated")
+    return path is not None
+
+
+def maybe_repair_validator(ctx: Context) -> None:
+    """Once per problem: the validator crashed or timed out on an input the reference handles; ask for a
+    faster/sturdier one, so valid max-size tests stop being thrown away."""
+    if ctx.validator_evidence is None or ctx.judge.validator is None or STOP.is_set():
+        return
+    with ctx._repair_lock:
+        if ctx.validator_repaired:
+            return
+        ctx.validator_repaired = True
+    test, err = ctx.validator_evidence
+    if not ctx.judge.expected(test).ok:
+        return  # the reference fails as well: probably an invalid input, nothing to learn
+    old = ctx.judge.validator.read_text(encoding="utf-8")
+    prompt = (prompts.validator(ctx.p) + f"\n## Your previous validator\n```python\n{old}\n```\n\n"
+              + prompts.validator_speed(err.replace("VALIDATOR_FAILED:", "").strip()[:1500], len(test)))
+
+    def check(path: Path) -> str | None:
+        basic = _validator_basic(ctx, path)
+        if basic:
+            return basic
+        it = call(path, "validate", {"tests": [test]}, budget=60)[0]
+        return f"it still fails on that input: {it.error}" if it.infra else None
+
+    new = ctx.ask_code("validator-fix", prompt, "validate", check, prompts.validator_fix, temperature=0.2)
+    if new is not None:
+        ctx.judge.validator = new
+        cached = ctx._asset_cache("validator", prompts.validator(ctx.p))  # later runs reuse the repaired one
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(new, cached)
+        ctx.event("validator_replaced", path=str(new))
+        ctx.log("validator replaced by a faster/sturdier version")
+
+
+def revalidate_found(ctx: Context) -> None:
+    """Records from runs without a validator: validate them now that one exists."""
+    if ctx.judge.validator is None:
+        return
+    for name, f in list(ctx.found.items()):
+        path = ctx.pdir / f"{name}.txt"
+        if f.validated or not path.exists():
+            continue
+        err = ctx.judge.validate([path.read_text(encoding="utf-8")])[0]
+        ctx.event("revalidated", wrong=name, valid=err is None, error=(err or "")[:300])
+        if err is None:
+            with ctx._lock:
+                if ctx.found.get(name) is not f:
+                    continue
+                f2 = dataclasses.replace(f, validated=True)
+                ctx.found[name] = f2
+                atomic_write(ctx.pdir / f"{name}.json", json.dumps(asdict(f2), ensure_ascii=False, indent=1))
+
+
+# Only explicit "print any" / tolerance phrases: a bare "if there are several answers" is just as often followed
+# by a tie-break ("..., print the smallest"), which makes the answer unique. Unclear cases go to the model.
+_MULTI_RE = re.compile(
+    r"выведите\s+любо|выведите\s+произвольн|можно\s+вывести\s+любо|разрешается\s+вывести\s+любо"
+    r"|print\s+any|output\s+any"
+    r"|(абсолютн\w*|относительн\w*)\s+(\w+\s+){0,3}погрешност\w*|погрешност\w*\s+не\s+(более|превыша\w*)"
+    r"|(absolute|relative)\s+(\w+\s+){0,3}error", re.I)
+_TIE_BREAK_RE = re.compile(r"минимальн|максимальн|наименьш|наибольш|лексикограф|smallest|largest|minim|maxim|"
+                           r"lexicograph", re.I)
+
+
+def _multi_answer_phrase(statement: str) -> str | None:
+    for sentence in re.split(r"(?<=[.!?])\s+", statement):
+        m = _MULTI_RE.search(sentence)
+        if m and not _TIE_BREAK_RE.search(sentence):
+            return m.group(0)
+    return None
+
+
+def answer_uniqueness(ctx: Context) -> tuple[bool | None, str]:
+    """True / False / None (unknown). Unknown is treated as 'not unique' by the caller (fail safe)."""
+    mismatch = [k for k, (inp, out) in enumerate(ctx.p.samples, 1)
+                if ctx.judge.expected(inp).ok
+                and not tokens_equal(out, ctx.judge.expected(inp).stdout, ctx.judge.float_output)]
+    if mismatch:
+        return False, f"reference differs from samples {mismatch}"
+    phrase = _multi_answer_phrase(ctx.p.statement)
+    if phrase:
+        return False, f"statement: {phrase!r}"
+    prompt = prompts.uniqueness(ctx.p)
+    cache = ctx.pdir / "assets" / f"uniqueness-{sha1(prompts.PROMPTS_VERSION + prompt)[:16]}.json"
+    if cache.exists() and not ctx.fresh_assets:
+        try:
+            data = json.loads(cache.read_text(encoding="utf-8"))
+            if isinstance(data.get("unique"), bool):
+                return data["unique"], str(data.get("reason", ""))
+        except (OSError, ValueError, AttributeError):
+            pass
+    try:
+        text = ctx.llm.chat(prompts.msgs(prompt), kind="uniqueness", tag=ctx.p.id, temperature=0.0, max_tokens=600)
+    except LLMError as exc:
+        ctx.event("llm_error", kind="uniqueness", error=str(exc)[:300])
+        return None, f"LLM error: {exc}"
+    unique = json_bool(text, "unique")
+    if unique is None:
+        return None, f"unparsed reply: {str(text)[:200]!r}"
+    obj = extract_json(text) or {}
+    reason = str(obj.get("reason", ""))[:300]
+    atomic_write(cache, json.dumps({"unique": unique, "reason": reason}, ensure_ascii=False))
+    return unique, reason
+
+
+def build_checker(ctx: Context) -> None:
+    j = ctx.judge
+    unique, reason = answer_uniqueness(ctx)
+    ctx.event("uniqueness", unique=unique, reason=reason[:300])
+    if unique is True:
+        return
+    good = _good_samples(ctx)
+    state = {"probed": False}
+
+    def basic(path: Path) -> str | None:
+        cases = []
+        for inp, out in good:
+            ref = j.expected(inp).stdout
+            cases += [{"inp": inp, "expected": ref, "got": ref}, {"inp": inp, "expected": ref, "got": out}]
+        if not cases:
+            # Nothing to verify it against: at least make sure the module imports (a per-case error is fine).
+            call(path, "check", {"cases": [{"inp": "1\n", "expected": "1\n", "got": "1\n"}]}, budget=30)
+            return None
+        items = call(path, "check", {"cases": cases + [dict(cases[0], got="")]}, budget=60)
+        for c, it in zip(cases, items):
+            if it.error is not None or it.value is not True:
+                return (f"it rejects a correct output.\ninput:\n{c['inp'][:1000]}\nreference output:\n"
+                        f"{c['expected'][:500]}\nrejected output:\n{c['got'][:500]}\n{it.error or 'returned False'}")
+        if items[-1].error is None and items[-1].value:
+            return "it accepts an EMPTY output, so it does not verify anything"
+        return None
+
+    def check(path: Path) -> str | None:
+        err = basic(path)
+        if err or state["probed"]:
+            return err
+        state["probed"] = True
+        probes = [{"inp": inp, "expected": ref, "got": m} for inp, _ in good
+                  for ref in [j.expected(inp).stdout] for m in _answer_mutants(ref)][:40]
+        if not probes:
+            return None
+        items = call(path, "check", {"cases": probes}, budget=60)
+        rejected = sum(1 for it in items if it.error is None and it.value is False)
+        ctx.event("checker_probe", rejected=rejected, total=len(probes))
+        return None if rejected else SoftError(prompts.checker_probe(probes))
+
+    j.checker = ctx.ask_code("checker", prompts.checker(ctx.p), "check", check, prompts.checker_fix,
+                             temperature=0.2, cache=bool(good), cache_check=basic)
+    if j.checker is not None and not good:
+        j.wa_certain = False  # never checked on a single correct output: its WA verdicts are not auto-submitted
+        ctx.wa_doubt = "the checker could not be verified (no usable statement sample)"
+        ctx.log("WARNING: checker not verified on any sample — WA finds will not be auto-submitted")
+    if j.checker is None:
+        if unique is None:
+            j.wa_certain = False
+            ctx.log("WARNING: answer uniqueness unknown and no checker — WA finds will not be auto-submitted")
+        else:
+            j.wa_trusted = False
+            ctx.log("WARNING: multi-answer problem without checker — only RE/TLE/MLE/OLE verdicts will count")
+
+
+def build_generator(ctx: Context, focus: str, kind: str, prompt: str | None = None,
+                    cache: bool = False) -> Path | None:
+    def check(path: Path) -> str | None:
+        jobs = [[s, size] for size in ("tiny", "small", "medium") for s in range(6)]
+        items = call(path, "gen", {"jobs": jobs}, budget=120)
+        items += call(path, "gen", {"jobs": [[101, "large"], [102, "large"]]}, budget=120)
+        sizes = [size for _, size in jobs] + ["large", "large"]
+        errors = [f"size {z}: {it.error}" for z, it in zip(sizes, items) if it.error]
+        made = [(z, it.value) for z, it in zip(sizes, items) if isinstance(it.value, str)]
+        verdicts = ctx.judge.validate([t for _, t in made])
+        unknown = [(t, v) for (_, t), v in zip(made, verdicts) if validator_failed(v)]
+        if unknown:
+            ctx.note_validator_failure(*unknown[-1])  # type: ignore[arg-type]
+            if len(unknown) == len(made):
+                raise HelperInfraError(unknown[-1][1])
+        errors += [f"size {z}: invalid input:\n{t[:300]}\nvalidator: {v}"
+                   for (z, t), v in zip(made, verdicts) if v and not validator_failed(v)]
+        good = sum(v is None for v in verdicts)
+        if good >= 0.7 * (len(sizes) - len(unknown)) and not any(e.startswith("size large") for e in errors):
+            return None
+        return "\n---\n".join(errors[:5]) or "no valid inputs produced"
+
+    return ctx.ask_code(kind, prompt or prompts.generator(ctx.p, focus), "gen", check,
+                        lambda e: prompts.generator_fix([e]), temperature=0.5, cache=cache)
+
+
+# ============================================================================ stress
+
+SIZE_SCHEDULE = ["tiny", "tiny", "small", "tiny", "small", "small", "medium", "small", "medium", "large"]
+BATCH = {"tiny": 48, "small": 48, "medium": 12, "large": 3}
+
+
+def _test_stream(gen: Path, with_enum: bool, deadline: float):
+    """Yields (size, tests, error). A failing size is dropped; the stream continues with the others."""
+    if with_enum:
+        left = deadline - time.monotonic()
+        try:
+            items = call(gen, "enum", {"limit": 3000}, budget=max(5.0, min(30.0, left / 3)))
+            enum = [it.value for it in items if isinstance(it.value, str)]
+        except ScriptError as exc:
+            enum = []
+            yield "enum", [], f"enumerate_small failed: {exc}"
+        for k in range(0, len(enum), 64):
+            yield "enum", enum[k:k + 64], ""
+    seeds = itertools.count(random.SystemRandom().randrange(1, 10 ** 9))  # new inputs on every run
+    dead: set[str] = set()
+    for size in itertools.cycle(SIZE_SCHEDULE):
+        if dead >= set(SIZE_SCHEDULE):
+            return
+        if size in dead:
+            continue
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        jobs = [[next(seeds), size] for _ in range(BATCH[size])]
+        try:
+            items = call(gen, "gen", {"jobs": jobs}, budget=max(5.0, min(180.0, left)))
+        except ScriptError as exc:
+            dead.add(size)
+            yield size, [], f"generator failed for size {size}: {exc}"
+            continue
+        tests = [it.value for it in items if isinstance(it.value, str)]
+        errs = [it.error for it in items if it.error]
+        if errs and not tests:
+            dead.add(size)
+        yield size, tests, (f"{len(errs)} of {len(items)} jobs failed: {errs[0]}" if errs else "")
+
+
+def stress(ctx: Context, gen: Path | None, label: str, seconds: float,
+           targets: list[Solution] | None = None, with_enum: bool = True) -> dict:
+    """Random/exhaustive inputs from `gen`; compare every remaining wrong solution with the reference."""
+    stats = {"tests": 0, "invalid": 0, "unverifiable": 0, "ref_failed": 0, "batches": 0, "dupes": 0,
+             "gen_errors": 0, "errors": 0, "seconds": 0.0, "stop": ""}
+    if gen is None:
+        stats["stop"] = "no generator"
+        return stats
+    t0 = time.monotonic()
+    deadline = t0 + seconds
+    seen: set[str] = set()
+    pool = ThreadPoolExecutor(max_workers=SETTINGS.workers)
+    try:
+        for size, batch, gen_err in _test_stream(gen, with_enum, deadline):
+            if gen_err:
+                stats["gen_errors"] += 1
+                ctx.event("gen_error", label=label, size=size, error=gen_err[:600])
+            if STOP.is_set():
+                stats["stop"] = "interrupted"
+                break
+            rem = ctx.remaining()
+            alive = [w for w in (targets or rem) if w in rem]
+            if not alive:
+                stats["stop"] = "all targets broken"
+                break
+            if time.monotonic() > deadline:
+                stats["stop"] = "time"
+                break
+            fresh = []
+            for t in batch:
+                h = sha1(t)
+                if h in seen:
+                    stats["dupes"] += 1
+                else:
+                    seen.add(h)
+                    fresh.append(t)
+            if not fresh:
+                continue
+            try:
+                _stress_batch(ctx, pool, fresh, alive, label, size, stats)
+            except Exception as exc:  # noqa: BLE001 - one bad batch must not end the stress
+                stats["errors"] += 1
+                ctx.event("stress_error", label=label, size=size, error=repr(exc)[:600])
+        else:
+            stats["stop"] = "time" if time.monotonic() > deadline else "generator exhausted"
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    stats["seconds"] = round(time.monotonic() - t0, 1)
+    ctx.event("stress_done", label=label, **stats)
+    ctx.log(f"stress[{label}] done: {stats}")
+    return stats
+
+
+def _stress_batch(ctx: Context, pool: ThreadPoolExecutor, batch: list[str], alive: list[Solution],
+                  label: str, size: str, stats: dict) -> None:
+    verdicts = ctx.judge.validate(batch)
+    valid = []
+    for t, v in zip(batch, verdicts):
+        if v is None:
+            valid.append(t)
+        elif validator_failed(v):
+            stats["unverifiable"] += 1
+            ctx.note_validator_failure(t, v)
+        else:
+            stats["invalid"] += 1
+    stats["batches"] += 1
+
+    def run(test: str):
+        exp = ctx.judge.expected(test)
+        if not exp.ok:
+            return test, None
+        return test, ctx.judge.judge_many(alive, test, exp)
+
+    failures: dict[str, list[tuple[str, Outcome]]] = {}
+    for test, res in pool.map(run, valid):
+        stats["tests"] += 1
+        if res is None:
+            stats["ref_failed"] += 1
+            continue
+        for w, o in zip(alive, res):
+            if o.broken:
+                failures.setdefault(w.name, []).append((test, o))
+    for w in alive:
+        # Cheap verdicts first; at most one TLE confirmation (it needs the machine alone) per batch.
+        cands = sorted(failures.get(w.name, []), key=lambda x: (x[1].verdict == "TLE", len(x[0])))
+        tried, tle_tried = 0, False
+        for test, o in cands:
+            if STOP.is_set() or tried >= 3 or w not in ctx.remaining():
+                break
+            if ctx.is_rejected(w, test):
+                continue
+            if o.verdict == "TLE":
+                if tle_tried:
+                    continue
+                tle_tried = True
+            tried += 1
+            o = ctx.judge.confirm(w, test, o)
+            if o.confirmed:
+                ctx.adjudicate(w, test, o)
+                ctx.record(w, test, o, f"{label}:{size}")
+
+
+# ============================================================================ targeted analysis
+
+def _history_line(i: int, test: str, o: Outcome, has_validator: bool) -> str:
+    if o.status == "PASSED":
+        res = f"did NOT break it ({o.detail}; cpu {o.cpu:.2f}s)"
+    elif o.status == "INVALID":
+        res = f"INVALID input: {o.detail[:300]}"
+    elif o.status == "UNVERIFIABLE":
+        res = "could not be validated (the validator failed on it)"
+    elif o.status == "CORRECT_FAILED":
+        res = f"unusable: {o.detail}"
+    elif o.runs and o.confirmed == o.runs:
+        res = f"broke it with {o.verdict} ({o.confirmed}/{o.runs} re-runs)"
+        if not has_validator:
+            res += ", but the input could not be validated"
+        elif o.disputed:
+            res += ", but the output looks acceptable on closer inspection (several answers possible)"
+    else:
+        res = f"broke it with {o.verdict} only in {o.confirmed}/{o.runs} re-runs (not reproducible)"
+    return f"- test {i}: `{_head(test)}` -> {res}"
+
+
+FOCUS_ORDER = ["general", "edge", "tle", "gen", "rethink", "general", "gen"]
+
+
+def _replay_siblings(ctx: Context, wrong: Solution) -> None:
+    """Counter-tests of the other wrong solutions often break this one too (costs CPU only)."""
+    for name in sorted(ctx.found):
+        if name == wrong.name or STOP.is_set() or wrong not in ctx.remaining():
+            continue
+        path = ctx.pdir / f"{name}.txt"
+        if path.exists():
+            ctx.try_break(wrong, path.read_text(encoding="utf-8"), f"sibling-test-of-{name}")
+
+
+def targeted(ctx: Context, wrong: Solution) -> None:
+    """Per wrong solution: Qwen reads both codes, states hypotheses, writes tests; failures feed back.
+    Rounds and their history persist in out/<pid>/history, so a re-run continues instead of restarting."""
+    _replay_siblings(ctx, wrong)
+    saved = ctx.load_history(wrong.name)
+    history: list[str] = saved["history"]
+    tried: list[str] = saved["tried"]
+    tried_set = set(tried) | ctx.rejected.get(wrong.name, set())  # tests the official judge did not accept
+    start = saved["round"]
+    for rnd in range(start, start + SETTINGS.analysis_rounds):
+        if STOP.is_set() or wrong not in ctx.remaining():
+            return
+        maybe_repair_validator(ctx)
+        focus = FOCUS_ORDER[rnd % len(FOCUS_ORDER)]
+        hist = "\n".join(history[-15:])
+        temp = min(0.9, 0.3 + 0.1 * rnd)
+        wa_ok = ctx.judge.wa_trusted
+        if focus == "gen":
+            prompt = prompts.targeted_generator(ctx.p, wrong, ctx.judge.wrong_limit, hist, wa_ok)
+            gen = build_generator(ctx, "targeted", f"tgen-{wrong.name}-r{rnd}", prompt)
+            if gen is None:
+                history.append(f"- round {rnd}: could not build a valid biased generator")
+            else:
+                st = stress(ctx, gen, f"targeted-gen-r{rnd}", SETTINGS.stress_seconds / 2, targets=[wrong],
+                            with_enum=False)
+                if wrong in ctx.remaining():
+                    history.append(f"- round {rnd}: a biased random generator produced {st['tests']} valid tests "
+                                   f"in {st['seconds']}s without breaking it (stopped: {st['stop']})")
+            ctx.save_history(wrong.name, rnd + 1, history, tried)
+            continue
+
+        produced: list[str] = []
+        rejected: list[tuple[str, str]] = []
+
+        def check(path: Path) -> str | None:
+            items = call(path, "tests", budget=120)
+            tests = [it.value for it in items if isinstance(it.value, str) and it.value.strip()]
+            if not tests:
+                return "tests() returned no inputs"
+            fresh = [t for t in dict.fromkeys(tests) if sha1(t) not in tried_set]
+            if not fresh:
+                return "all these inputs were already tried in previous rounds; write NEW tests for other hypotheses"
+            verdicts = ctx.judge.validate(fresh)
+            produced[:] = [t for t, v in zip(fresh, verdicts) if v is None]
+            rejected[:] = [(t, v) for t, v in zip(fresh, verdicts) if v and not validator_failed(v)]
+            unknown = [(t, v) for t, v in zip(fresh, verdicts) if validator_failed(v)]
+            if unknown:
+                ctx.note_validator_failure(*unknown[0])  # type: ignore[arg-type]
+            if produced:
+                return None
+            if not rejected:
+                raise HelperInfraError(unknown[0][1] if unknown else "no tests")
+            msg = "\n---\n".join(f"invalid input:\n{t[:300]}\nvalidator: {v.strip()[-300:]}" for t, v in rejected[:5])
+            if len(rejected) > 5:
+                msg += f"\n---\n({len(rejected) - 5} more invalid inputs omitted)"
+            return msg
+
+        path = ctx.ask_code(f"tests-{wrong.name}-r{rnd}-{focus}",
+                            prompts.targeted(ctx.p, wrong, focus, ctx.judge.wrong_limit, hist, wa_ok),
+                            "tests", check, prompts.tests_fix, temperature=temp)
+        for t, v in rejected[:3]:
+            history.append(f"- INVALID input `{_head(t, 100)}`: {v.strip()[-160:]}")
+        if path is None:
+            history.append(f"- round {rnd} ({focus}): could not produce valid tests")
+            ctx.save_history(wrong.name, rnd + 1, history, tried)
+            continue
+        for test in produced:
+            if STOP.is_set():
+                break
+            h = sha1(test)
+            if h not in tried_set:
+                tried_set.add(h)
+                tried.append(h)
+            o = ctx.try_break(wrong, test, f"targeted-{focus}-r{rnd}", already_valid=True)
+            history.append(_history_line(len(history) + 1, test, o, ctx.judge.validator is not None))
+            if wrong not in ctx.remaining():
+                break
+        # Tests written for this wrong solution often break its siblings too (no extra tokens).
+        for test in produced:
+            for other in ctx.remaining():
+                if other is not wrong and not STOP.is_set():
+                    ctx.try_break(other, test, f"targeted-{focus}-r{rnd}(for {wrong.name})", already_valid=True)
+        ctx.save_history(wrong.name, rnd + 1, history, tried)

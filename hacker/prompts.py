@@ -1,0 +1,295 @@
+"""Prompt templates for Qwen Coder. Every template is generic: nothing here is problem-specific."""
+from __future__ import annotations
+
+import difflib
+
+from .problem import Problem, Solution
+
+PROMPTS_VERSION = "4"  # part of the asset cache key: bump when prompts change meaningfully
+
+SYSTEM = (
+    "You are an expert competitive programmer and a professional tester who hacks solutions on "
+    "Codeforces. You write correct, runnable Python 3 code using only the standard library. "
+    "Follow the requested function signatures exactly. Helper code must not read stdin or print; "
+    "it returns values. Never use a bare `except:` (catch `Exception` at most). "
+    "Answer with exactly one ```python code block unless asked otherwise."
+)
+
+LANG_NAME = {"cpp": "C++", "py": "Python 3"}
+
+
+def _statement(p: Problem) -> str:
+    return f"## Problem statement (may be in Russian)\n\n{p.statement.strip()}\n"
+
+
+def _code(title: str, sol: Solution) -> str:
+    return f"## {title} ({LANG_NAME.get(sol.lang, sol.lang)})\n\n```{sol.lang}\n{sol.source.rstrip()}\n```\n"
+
+
+def _limits(p: Problem, tle_limit: float) -> str:
+    return (f"Limits: time {p.time_limit:g} s CPU per test, memory {p.memory_mb} MiB. "
+            f"A test counts as TLE when the solution needs more than {tle_limit:g} s.\n")
+
+
+def msgs(user: str) -> list[dict]:
+    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
+
+
+SIZES = """   `size` is one of:
+   - "tiny":   the smallest structures (n = 1..4) and tiny values, so corner cases appear often;
+   - "small":  n up to ~10, small values (to provoke duplicates, ties and collisions);
+   - "medium": n up to ~1000, values over the whole allowed range;
+   - "large":  close to the maximum constraints.
+   If the input contains several test cases, vary their number too: "large" should sometimes be the
+   maximum number of tiny cases and sometimes one case of maximum size (respect limits on the sum of n)."""
+
+
+# --------------------------------------------------------------------------- validator
+
+def validator(p: Problem) -> str:
+    return f"""{_statement(p)}
+## Task
+Write a Python 3 function `validate(inp: str) -> None` that checks that `inp` is a VALID input for
+this problem: the exact input format and EVERY constraint and guarantee of the statement (value ranges,
+counts, lengths, allowed characters, distinctness, ordering, connectivity, "the answer exists"
+guarantees, total input size, ...). Raise `AssertionError` with a short message on any violation.
+
+Rules:
+- Parse by lines and whitespace-separated tokens; tolerate trailing spaces and a missing final newline,
+  but require the correct number of tokens on each line and no extra tokens at the end.
+- It must be fast on maximum-size inputs (linear or n log n; use sets, not `x in list`) and must not
+  use deep recursion.
+- Check guarantees, not just ranges. If a guarantee is hard to verify exactly, verify it with a correct
+  algorithm anyway (e.g. BFS for connectivity).
+"""
+
+
+def validator_fix(error: str) -> str:
+    return f"""Your validator is wrong: {error}
+The official sample inputs from the statement are valid by definition. Fix the validator and answer
+with the full corrected code in one ```python block."""
+
+
+PROBE_MARK = "Your validator ACCEPTS these inputs"
+
+
+def validator_probe(accepted: list[str]) -> str:
+    shown = "\n---\n".join(t[:300] for t in accepted[:6])
+    return f"""{PROBE_MARK} (they are small modifications of the official samples):
+{shown}
+
+If any of them violates a constraint or guarantee of the statement, fix the validator so that it raises
+AssertionError on it. If all of them are really valid inputs, answer with the same code unchanged.
+Answer with the full code in one ```python block."""
+
+
+def validator_speed(error: str, size: int) -> str:
+    return f"""Your validator failed on an input of {size} bytes that may well be valid:
+{error}
+
+A validator must handle maximum-size inputs quickly: linear or n log n time, sets/dicts instead of
+`x in list`, no recursion (use explicit stacks). Rewrite it and answer with the full code in one
+```python block."""
+
+
+# --------------------------------------------------------------------------- output uniqueness / checker
+
+def uniqueness(p: Problem) -> str:
+    return f"""{_statement(p)}
+## Question
+For a valid input, is the accepted output UNIQUE (exactly one correct output up to whitespace)?
+If the statement allows several answers ("print any of them", "any optimal sequence", any valid
+construction) or the answer is a real number compared with tolerance, it is NOT unique.
+Answer only with JSON: {{"unique": true or false, "reason": "<one sentence>"}}"""
+
+
+def checker(p: Problem) -> str:
+    return f"""{_statement(p)}
+{_code("Reference (correct) solution", p.correct)}
+## Task
+The output of this problem is not unique. Write a Python 3 function
+`check(inp: str, expected: str, got: str) -> bool` that returns True iff `got` is an ACCEPTED output
+for input `inp`. `expected` is the reference solution's output on the same input (use it e.g. for the
+optimal value). Verify `got` completely: format, every constraint of the required answer, optimality.
+Real numbers: use the tolerance stated in the problem (1e-6 if none is stated).
+Return False when `got` is malformed or wrong. Do NOT wrap the parsing of `inp` or `expected` in
+try/except: let your own errors raise (a crash counts as "accepted", never as a wrong answer).
+Never use a bare `except:`. It must run in about O(n log n) on maximum-size outputs, without recursion.
+"""
+
+
+def checker_fix(error: str) -> str:
+    if error.startswith(CHECKER_PROBE_MARK):
+        return error
+    return f"""Your checker is wrong: {error}
+The reference solution is correct, so its outputs must be accepted. Fix the checker and answer with the
+full corrected code in one ```python block."""
+
+
+CHECKER_PROBE_MARK = "Your checker ACCEPTS all of these modified outputs"
+
+
+def checker_probe(cases: list[dict]) -> str:
+    shown = "\n---\n".join(f"input:\n{c['inp'][:200]}\nreference output:\n{c['expected'][:200]}\n"
+                           f"modified output:\n{c['got'][:200]}" for c in cases[:4])
+    return f"""{CHECKER_PROBE_MARK} (each is the reference output with one number changed by 1 or two
+neighbouring tokens swapped):
+{shown}
+
+A checker that accepts every one of them probably does not verify the answer. If some of them are wrong
+answers, fix the checker so that it rejects them. If all of them are really correct answers, answer with
+the same code unchanged. Answer with the full code in one ```python block."""
+
+
+def adjudicate(p: Problem, inp: str, expected: str, got: str) -> str:
+    return f"""{_statement(p)}
+## Question
+Input:
+```
+{inp.rstrip()}
+```
+Output of the reference (correct) solution:
+```
+{expected.rstrip()}
+```
+Output of another solution:
+```
+{got.rstrip()}
+```
+Is the other solution's output ALSO an accepted answer for this input according to the statement
+(several correct answers may exist)? Check it carefully against the statement, briefly showing your
+reasoning, then end with JSON: {{"acceptable": true or false, "reason": "<one sentence>"}}"""
+
+
+# --------------------------------------------------------------------------- random generator
+
+GEN_FOCUS = {
+    "random": "Make the distribution diverse.",
+    "edge": ("Bias heavily towards boundary and degenerate cases: minimal and maximal values, equal "
+             "elements, n=1, extremes of every range, special cases mentioned in the statement; for "
+             "multi-test inputs also a large case followed by small ones."),
+}
+
+
+def generator(p: Problem, focus: str = "random") -> str:
+    return f"""{_statement(p)}
+{_code("Reference (correct) solution, for understanding the input format", p.correct)}
+## Task
+Write a Python 3 module with two functions:
+
+1. `gen(rng: random.Random, size: str) -> str` — returns ONE random VALID input as a string.
+{SIZES}
+   Use only `rng` for randomness. {GEN_FOCUS.get(focus, focus)}
+
+2. `enumerate_small() -> list[str]` — an EXHAUSTIVE list (at most 2000 items) of all valid inputs with
+   the smallest parameters (brute-force enumeration of tiny cases).
+
+Every produced input MUST satisfy every constraint and guarantee of the statement, otherwise it is useless.
+`import random` at the top.
+"""
+
+
+def generator_fix(errors: list[str]) -> str:
+    joined = "\n---\n".join(errors[:5])
+    return f"""Your generator produced invalid inputs or crashed. Errors (from the validator or Python):
+{joined}
+
+Fix the module (keep both functions) and answer with the full corrected code in one ```python block."""
+
+
+# --------------------------------------------------------------------------- targeted analysis
+
+FOCUS = {
+    "general": (
+        "Find the bug that makes the wrong solution produce a WRONG ANSWER or a RUNTIME ERROR. "
+        "Compare it line by line with the statement and the reference solution."
+    ),
+    "tle": (
+        "Focus on TIME LIMIT. Estimate the complexity of the WRONG solution on the worst valid input "
+        "(C++ does roughly 3e8 simple operations per second, Python about 1e7). Build maximum-size inputs "
+        "that maximize its running time: quadratic behaviour on sorted/equal/special data, deep recursion, "
+        "slow I/O, hash collisions for unordered containers, repeated expensive work. With a limit on the "
+        "sum of n over test cases, also try the maximum number of tiny cases (per-case O(MAXN) "
+        "initialization)."
+    ),
+    "edge": (
+        "Focus on BOUNDARIES: minimal and maximal sizes, values at the limits of every range, integer "
+        "overflow (int32 2^31-1, int64 2^63-1), zero/one/equal elements, empty answers, special cases "
+        "described in the statement, precision issues, off-by-one in loops and comparisons. If the input "
+        "has several test cases: a large case followed by small ones (state not reset), many identical "
+        "cases, the maximum number of minimal cases."
+    ),
+    "rethink": (
+        "All previous hypotheses failed. Re-read the wrong solution from scratch, simulate it by hand on "
+        "small inputs, and find a DIFFERENT behavioural difference from the reference solution."
+    ),
+}
+
+PY_HINT = ("The wrong solution is Python: the default recursion limit is about 1000 (deeper recursion is "
+           "a runtime error), and per-line input() on 1e5+ lines plus big loops are slow.\n")
+
+
+def _diff(p: Problem, wrong: Solution) -> str:
+    """When the wrong solution is a near-copy of the reference, the diff pinpoints the candidate bugs."""
+    if wrong.lang != p.correct.lang:
+        return ""
+    a, b = p.correct.source, wrong.source
+    if difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() < 0.5:
+        return ""
+    d = "\n".join(difflib.unified_diff(a.splitlines(), b.splitlines(), "correct", "wrong", n=3, lineterm=""))
+    if not d:
+        return ""
+    if len(d) > 6000:
+        d = d[:6000] + "\n... (diff truncated)"
+    return (f"## Where the WRONG solution differs from the reference (unified diff)\n```diff\n{d}\n```\n"
+            "Each hunk is a candidate bug: for each hunk, state the input property under which the two "
+            "versions behave differently, and aim a test at it.\n")
+
+
+def _verdict_note(wa_ok: bool) -> str:
+    if wa_ok:
+        return ""
+    return ("Note: outputs cannot be compared on this problem (several answers are possible and no checker "
+            "is available), so only a RUNTIME ERROR, TIME LIMIT or MEMORY LIMIT counts.\n")
+
+
+def targeted(p: Problem, wrong: Solution, focus: str, tle_limit: float, history: str, wa_ok: bool = True) -> str:
+    hist = f"\n## Previous attempts on this wrong solution\n{history}\n" if history else ""
+    return f"""{_statement(p)}
+{_limits(p, tle_limit)}
+{_code("Reference (correct) solution", p.correct)}
+{_code("WRONG solution — it fails on at least one valid test", wrong)}
+{_diff(p, wrong)}{hist}
+## Task
+{FOCUS[focus]}
+{PY_HINT if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}
+First, briefly list concrete suspicious places in the WRONG solution (one line each).
+Then write a Python 3 function `tests() -> list[str]` returning 3 to 10 concrete VALID inputs, each one
+aimed at one of your hypotheses (put a comment above it). Build large inputs programmatically.
+Every input must satisfy all constraints of the statement exactly. Do not repeat inputs listed in the
+previous attempts.
+"""
+
+
+def targeted_generator(p: Problem, wrong: Solution, tle_limit: float, history: str, wa_ok: bool = True) -> str:
+    hist = f"\n## Previous attempts on this wrong solution\n{history}\n" if history else ""
+    return f"""{_statement(p)}
+{_limits(p, tle_limit)}
+{_code("Reference (correct) solution", p.correct)}
+{_code("WRONG solution — it fails on at least one valid test", wrong)}
+{_diff(p, wrong)}{hist}
+## Task
+Hand-made tests did not break the wrong solution yet. Write a Python 3 function
+`gen(rng: random.Random, size: str) -> str` that produces random VALID inputs biased towards the
+situations where the WRONG solution behaves differently from the reference one.
+{SIZES}
+{PY_HINT if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}We will run it thousands of times and compare both solutions. Use only `rng` for randomness.
+`import random` at the top.
+"""
+
+
+def tests_fix(error: str) -> str:
+    return f"""Your code failed or produced invalid inputs:
+{error}
+
+Fix it and answer with the full corrected code in one ```python block."""

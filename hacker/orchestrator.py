@@ -1,0 +1,161 @@
+"""Pipeline for one problem and for the whole problem set."""
+from __future__ import annotations
+
+import json
+import os
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from .config import SETTINGS
+from .judge import Judge
+from .llm import LLM
+from .problem import Problem
+from .strategies import (STOP, Context, build_checker, build_generator, build_validator, load_found,
+                         maybe_repair_validator, revalidate_found, samples, stress, targeted)
+
+__all__ = ["load_found", "solve_problem", "run_all", "summary", "print_summary"]
+
+
+def _guard(ctx: Context, stage: str, fn, *args):
+    """Run one stage; a crash is logged and the pipeline goes on with the next stage."""
+    if STOP.is_set():
+        return None
+    try:
+        return fn(*args)
+    except Exception:  # noqa: BLE001
+        tb = traceback.format_exc()
+        ctx.event("crash", stage=stage, trace=tb[-3000:])
+        ctx.log(f"stage {stage!r} crashed (continuing):\n{tb}")
+        return None
+
+
+def solve_problem(p: Problem, llm: LLM, run_dir: Path, out_dir: Path, force: bool,
+                  fresh_assets: bool = False) -> Context | None:
+    t0 = time.monotonic()
+    try:
+        judge = Judge(p)
+    except Exception as exc:  # noqa: BLE001 - reference solution does not compile
+        print(f"[{p.id}] cannot prepare reference solution: {exc}", flush=True)
+        return None
+    ctx = Context(p, judge, llm, run_dir / p.id, out_dir, force=force, fresh_assets=fresh_assets)
+    for name, note in judge.compile_notes.items():
+        ctx.event("compile_fallback", solution=name, attempt=note)
+        ctx.log(f"{name} compiled only with fallback: {note}")
+    for name, err in judge.compile_errors.items():
+        ctx.event("compile_error", wrong=name, error=err[:1500])
+        ctx.log(f"compile error in {name} (skipped)")
+    # Records of earlier runs are always loaded: a new candidate replaces one only if it is better.
+    ctx.found.update(load_found(out_dir, p.id))
+    if not ctx.remaining():
+        ctx.log("all wrong solutions already broken, skipping (use --force to redo)")
+        return ctx
+    ctx.log(f"start: {p.title!r}, TL {p.time_limit:g}s, {len(p.samples)} samples, "
+            f"targets {[w.name for w in ctx.remaining()]}")
+
+    _guard(ctx, "validator", build_validator, ctx)
+    ctx.validator_settled = True  # an unvalidated find counts as done only after this attempt (never at startup)
+    _guard(ctx, "output-kind", judge.detect_output_kind)
+    _guard(ctx, "checker", build_checker, ctx)  # must exist before any WA verdict (multi-answer problems)
+    ctx.checker_settled = True
+    _guard(ctx, "revalidate", revalidate_found, ctx)
+    _guard(ctx, "samples", samples, ctx)
+    if ctx.remaining():
+        gen = _guard(ctx, "gen-random", build_generator, ctx, "random", "gen-random", None, True)
+        _guard(ctx, "stress", stress, ctx, gen, "stress", SETTINGS.stress_seconds)
+    _guard(ctx, "validator-repair", maybe_repair_validator, ctx)
+    if judge.validator is None and not llm.disabled and (
+            ctx.remaining() or any(not f.validated for f in ctx.found.values())):
+        if _guard(ctx, "validator-retry", build_validator, ctx):
+            _guard(ctx, "revalidate", revalidate_found, ctx)
+    rem = ctx.remaining()
+    if rem and not STOP.is_set():
+        with ThreadPoolExecutor(max_workers=len(rem)) as pool:
+            list(pool.map(lambda w: _guard(ctx, f"targeted {w.name}", targeted, ctx, w), rem))
+    if ctx.remaining() and not STOP.is_set():
+        gen = _guard(ctx, "gen-edge", build_generator, ctx, "edge", "gen-edge", None, True)
+        _guard(ctx, "stress-edge", stress, ctx, gen, "stress-edge", SETTINGS.stress_seconds)
+    left = [w.name for w in ctx.remaining()]
+    ctx.event("problem_done", seconds=round(time.monotonic() - t0, 1), broken=sorted(ctx.found), remaining=left,
+              validator_failures=judge.validator_failures, checker_inconsistent=judge.checker_inconsistent)
+    ctx.log(f"done in {time.monotonic() - t0:.0f}s, remaining: {left}")
+    return ctx
+
+
+def run_all(problems: list[Problem], run_id: str | None = None, force: bool = False,
+            submit: bool = False, fresh_assets: bool = False) -> Path:
+    run_id = run_id or time.strftime("%Y%m%d-%H%M%S")
+    run_dir = SETTINGS.runs_dir / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    llm = LLM(log_dir=run_dir / "llm")
+    STOP.clear()
+    submitter = None
+    if submit:
+        from .submit import AutoSubmitter
+        submitter = AutoSubmitter(SETTINGS.submit_interval)
+        submitter.start()
+    t0 = time.monotonic()
+    pool = ThreadPoolExecutor(max_workers=SETTINGS.problem_workers)
+    interrupted = False
+    try:
+        futures = [pool.submit(solve_problem, p, llm, run_dir, SETTINGS.out_dir, force, fresh_assets)
+                   for p in problems]
+        for f in futures:
+            f.result()
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\n[run] interrupted: no new LLM requests; requests in flight finish, then the run stops "
+              "(Ctrl+C again to abort immediately)", flush=True)
+        STOP.set()
+        llm.stop("interrupted by user")
+        pool.shutdown(wait=False, cancel_futures=True)
+    finally:
+        try:
+            if submitter is not None:
+                submitter.finish()  # final flush of everything found
+        finally:
+            stats = {"run_id": run_id, "seconds": round(time.monotonic() - t0, 1), "interrupted": interrupted,
+                     **llm.stats(), "model": SETTINGS.llm_model, "summary": summary(problems)}
+            try:
+                (run_dir / "summary.json").write_text(json.dumps(stats, ensure_ascii=False, indent=1),
+                                                      encoding="utf-8")
+            except OSError:
+                pass
+    if interrupted:
+        print_summary(problems)
+        try:
+            pool.shutdown(wait=True)  # stages notice STOP at their next check
+        except KeyboardInterrupt:
+            print("[run] aborted", flush=True)
+            os._exit(130)
+        raise SystemExit(130)
+    pool.shutdown(wait=True)
+    print_summary(problems)
+    print(f"\nrun {run_id}: {stats['seconds']}s, {llm.calls} LLM calls "
+          f"({llm.prompt_tokens}+{llm.completion_tokens} tokens), logs in {run_dir}")
+    if llm.disabled:
+        print(f"WARNING: LLM was disabled during the run: {llm.disabled}")
+    return run_dir
+
+
+def summary(problems: list[Problem]) -> dict[str, dict[str, str]]:
+    table: dict[str, dict[str, str]] = {}
+    for p in problems:
+        found = load_found(SETTINGS.out_dir, p.id)
+        table[p.id] = {w.name: (f"{found[w.name].verdict}{found[w.name].flag()}" if w.name in found else "-")
+                       for w in p.wrongs}
+    return table
+
+
+def print_summary(problems: list[Problem]) -> None:
+    table = summary(problems)
+    cells = [v for r in table.values() for v in r.values()]
+    solid = sum(1 for v in cells if v != "-" and v[-1:].isupper())
+    width = max((len(r) for r in table.values()), default=5)
+    print("\nproblem | " + " | ".join(f"#{k:<4}" for k in range(1, width + 1)))
+    for pid, row in table.items():
+        print(f"{pid:>7} | " + " | ".join(f"{v:<5}" for v in row.values()))
+    print(f"broken: {solid}/{len(cells)} solid (auto-submitted) — tests in {SETTINGS.out_dir}")
+    print("flags: ? unvalidated/not reproducible, ~ platform-dependent (check on x86-64 Linux), "
+          "! model says the output is acceptable, u answer uniqueness unknown")
