@@ -263,23 +263,23 @@ def isolation_of_foreign_code():
 def submission_packaging():
     from hacker import submit
     SETTINGS.out_dir = TMP / "out"
-    meta = dict(problem="9", verdict="TLE", strategy="s", detail="", confirmed=3, runs=3, validated=True,
+    meta = dict(problem="u1", verdict="TLE", strategy="s", detail="", confirmed=3, runs=3, validated=True,
                 found_at=1.0)
     big = ("1000000000 " * 3000).encode()
-    for pair, data, extra in (("9-1", big, {}), ("9-2", b"2\n1 2\n", {"confirmed": 1}), ("7-3", b"5\n", {})):
+    for pair, data, extra in (("u1-1", big, {}), ("u1-2", b"2\n1 2\n", {"confirmed": 1}), ("u2-3", b"5\n", {})):
         d = SETTINGS.out_dir / pair.split("-")[0]
         d.mkdir(parents=True, exist_ok=True)
         (d / f"{pair}.txt").write_bytes(data)
         import hashlib
         (d / f"{pair}.json").write_text(json.dumps(dict(meta, wrong=pair, size=len(data),
                                                         sha=hashlib.sha1(data).hexdigest(), **extra)))
-    eq([i["pair"] for i in submit.collect()], ["7-3", "9-1"], "solid only")
-    eq([i["pair"] for i in submit.collect(True, only={"9"})], ["9-1", "9-2"], "filter by problem")
-    eq([i["pair"] for i in submit.collect(True, pairs={"9-2"})], ["9-2"], "filter by pair")
+    eq([i["pair"] for i in submit.collect()], ["u1-1", "u2-3"], "solid only")
+    eq([i["pair"] for i in submit.collect(True, only={"u1"})], ["u1-1", "u1-2"], "filter by problem")
+    eq([i["pair"] for i in submit.collect(True, pairs={"u1-2"})], ["u1-2"], "filter by pair")
     old = SETTINGS.submit_max_bytes
     SETTINGS.submit_max_bytes = 10_000
     try:
-        lone = submit.collect(pairs={"9-1"})
+        lone = submit.collect(pairs={"u1-1"})
         up1, _ = submit._build_uploads(lone, TMP / "up")
         up2, _ = submit._build_uploads(lone, TMP / "up")
         assert up1[0][0].suffix == ".zip", "a lone test over the limit must be zipped"
