@@ -90,6 +90,8 @@ def run_all(problems: list[Problem], run_id: str | None = None, force: bool = Fa
     run_dir.mkdir(parents=True, exist_ok=True)
     llm = LLM(log_dir=run_dir / "llm")
     STOP.clear()
+    from .scripts import sandbox_description
+    print(f"[run] model-written code: {sandbox_description()}", flush=True)
     submitter = None
     if submit:
         from .submit import AutoSubmitter

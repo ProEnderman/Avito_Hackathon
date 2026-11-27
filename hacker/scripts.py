@@ -1,20 +1,27 @@
 """Running LLM-written helper modules (validator / generator / checker / targeted tests) safely."""
 from __future__ import annotations
 
+import atexit
 import functools
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import SETTINGS
+from .config import ROOT, SETTINGS
 
 DRIVER = Path(__file__).with_name("_driver.py")
 _SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+# Credential stores in the home directory that model-written code has no reason to read.
+_HOME_SECRETS = (".ssh", ".gnupg", ".aws", ".azure", ".config", ".docker", ".kube", ".netrc", ".git-credentials",
+                 ".claude", ".pypirc", "Library/Keychains")
 
 
 def clean_env() -> dict[str, str]:
@@ -27,40 +34,127 @@ def clean_env() -> dict[str, str]:
     return env
 
 
-def _sandbox_profile() -> str:
-    tmp = os.path.realpath(tempfile.gettempdir()).replace('"', "")
-    return ("(version 1)(allow default)(deny network*)(deny file-write*)"
-            f'(allow file-write* (literal "/dev/null") (literal "/dev/dtracehelper") (subpath "{tmp}"))')
+# ---------------------------------------------------------------- staging: model code never runs from the project
+
+_stage_lock = threading.Lock()
+_stage_dir: list[Path] = []
+
+
+def stage_dir() -> Path:
+    """Private temp dir holding the driver and copies of the helper modules (the project dir stays unreadable)."""
+    with _stage_lock:
+        if not _stage_dir:
+            d = Path(os.path.realpath(tempfile.mkdtemp(prefix="hacker-helpers-")))
+            atexit.register(shutil.rmtree, d, True)
+            _stage_dir.append(d)
+        return _stage_dir[0]
+
+
+def _stage(path: Path, name: str | None = None) -> Path:
+    data = path.read_bytes()
+    target = stage_dir() / (name or f"m{hashlib.sha1(data).hexdigest()[:20]}.py")
+    if not target.exists() or name:
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
+    return target
 
 
 @functools.lru_cache(maxsize=1)
-def sandbox_prefix() -> tuple[str, ...]:
-    """Command prefix that isolates model-written code, or () if none works on this machine.
-    macOS: sandbox-exec, no network and no file writes outside the temp dir.
-    Linux: an unprivileged user + network namespace (no network), when the kernel allows it."""
-    cands: list[tuple[str, ...]] = []
+def _driver_path() -> Path:
+    return _stage(DRIVER, "_driver.py")
+
+
+def _real(p) -> str:
+    return os.path.realpath(str(p)).replace('"', "")
+
+
+def _python_dirs() -> list[str]:
+    exe = _real(sys.executable)
+    return sorted({_real(sys.prefix), _real(sys.base_prefix), _real(sys.exec_prefix), os.path.dirname(exe)})
+
+
+def _inside(path: str, roots: list[str]) -> bool:
+    return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
+
+
+# ---------------------------------------------------------------- sandboxes
+
+def _macos_profile(stage: Path) -> str:
+    tmp, home, root = _real(tempfile.gettempdir()), _real(Path.home()), _real(ROOT)
+    denied = [root] + [f"{home}/{p}" for p in _HOME_SECRETS]
+    profile = ("(version 1)(allow default)(deny network*)(deny file-write*)"
+               f'(allow file-write* (literal "/dev/null") (literal "/dev/dtracehelper") (subpath "{tmp}"))'
+               "(deny file-read* " + " ".join(f'(subpath "{d}")' for d in denied) + ")")
+    back = [d for d in _python_dirs() if _inside(d, denied)] + [_real(stage)]  # e.g. a venv inside the project
+    return profile + "(allow file-read* " + " ".join(f'(subpath "{d}")' for d in back) + ")"
+
+
+def _bwrap_args(stage: Path) -> tuple[str, ...]:
+    home, root = _real(Path.home()), _real(ROOT)
+    args = ["bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", "/", "/", "--dev", "/dev",
+            "--proc", "/proc", "--tmpfs", home]
+    if not _inside(root, [home]):
+        args += ["--tmpfs", root]
+    args += ["--tmpfs", "/tmp"]
+    for d in _python_dirs():  # python itself may live in the hidden dirs (pyenv, a venv)
+        if _inside(d, [home, root, "/tmp"]):
+            args += ["--ro-bind", d, d]
+    return (*args, "--bind", str(stage), str(stage))
+
+
+_KIND = {"sandbox-exec": "macOS sandbox-exec: no network; the project dir and credential dirs are unreadable; "
+                         "writes only to the temp dir",
+         "bwrap": "bubblewrap: no network; home and project dirs hidden; writes only to a private temp dir",
+         "unshare": "network namespace only: no network, but files (e.g. .env) are NOT protected",
+         "none": "no sandbox: files (e.g. .env) are NOT protected"}
+
+
+def _probe(prefix: tuple[str, ...], stage: Path) -> bool:
+    """Run the real driver on a tiny staged module through `prefix`."""
+    try:
+        mod = stage / "probe_helper.py"
+        mod.write_text("def validate(inp):\n    assert inp == 'ok'\n")
+        r = subprocess.run([*prefix, sys.executable, "-I", str(_driver_path()), str(mod), "validate"],
+                           input=json.dumps({"tests": ["ok", "no"], "job_seconds": 5, "budget": 20}),
+                           capture_output=True, text=True, timeout=60, env=clean_env(), cwd=stage)
+        res = [m for m in _messages(r.stdout) if "k" in m]
+        return [("ok" in m["r"]) for m in sorted(res, key=lambda m: m["k"])] == [True, False]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return False
+
+
+@functools.lru_cache(maxsize=1)
+def _sandbox() -> tuple[str, tuple[str, ...]]:
+    stage = stage_dir()
+    cands: list[tuple[str, tuple[str, ...]]] = []
     if sys.platform == "darwin" and os.path.exists(_SANDBOX_EXEC):
-        cands.append((_SANDBOX_EXEC, "-p", _sandbox_profile()))
+        cands.append(("sandbox-exec", (_SANDBOX_EXEC, "-p", _macos_profile(stage))))
     elif sys.platform.startswith("linux"):
-        cands.append(("unshare", "--user", "--map-root-user", "--net"))
-    for prefix in cands:
-        try:
-            r = subprocess.run([*prefix, sys.executable, "-I", "-c", "print('ok')"], capture_output=True,
-                               text=True, timeout=20, env=clean_env())
-            if r.returncode == 0 and r.stdout.strip() == "ok":
-                return prefix
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return ()
+        if shutil.which("bwrap"):
+            cands.append(("bwrap", _bwrap_args(stage)))
+        if shutil.which("unshare"):
+            cands.append(("unshare", ("unshare", "--user", "--map-root-user", "--net")))
+    for kind, prefix in cands:
+        if _probe(prefix, stage):
+            return kind, prefix
+    return "none", ()
+
+
+def sandbox_prefix() -> tuple[str, ...]:
+    return _sandbox()[1]
+
+
+def sandbox_kind() -> str:
+    return _sandbox()[0]
 
 
 def sandbox_description() -> str:
-    prefix = sandbox_prefix()
-    if not prefix:
-        return "no sandbox available: model code runs without secrets and with resource limits only"
-    if prefix[0] == _SANDBOX_EXEC:
-        return "macOS sandbox-exec: no network, writes only to the temp dir, no secrets, resource limits"
-    return "Linux user+net namespace: no network, no secrets, resource limits"
+    return (f"{_KIND[sandbox_kind()]}; always: no secrets in the environment, resource limits"
+            + ("" if sandbox_kind() in ("sandbox-exec", "bwrap") else
+               " — run on macOS or install bubblewrap (bwrap) to protect files as well"))
+
+
 JOB_KEYS = {"gen": "jobs", "validate": "tests", "check": "cases"}  # modes made of independent jobs
 
 
@@ -100,12 +194,13 @@ def call(module: Path, mode: str, payload: dict | None = None, budget: float = 6
     timeout = budget + job + 30  # the driver stops on its own well before this; this is the last resort
     try:
         res = subprocess.run(
-            [*sandbox_prefix(), sys.executable, "-I", str(DRIVER), str(module), mode],
+            [*sandbox_prefix(), sys.executable, "-I", str(_driver_path()), str(_stage(module)), mode],
             input=json.dumps(dict(payload or {}, job_seconds=job, budget=budget, cpu_seconds=timeout)),
             capture_output=True,
             text=True,
             timeout=timeout,
             env=clean_env(),
+            cwd=stage_dir(),
         )
         stdout = res.stdout
         cut = res.stderr.rfind("Timeout (")  # faulthandler stopped a job stuck in uninterruptible C code

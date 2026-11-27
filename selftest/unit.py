@@ -229,11 +229,16 @@ def isolation_of_foreign_code():
             "    except OSError:\n        out.append('no-net')\n"
             f"    try:\n        open({str(outside)!r}, 'w').close(); out.append('write')\n"
             "    except OSError:\n        out.append('no-write')\n"
+            f"    try:\n        open({str(ROOT / 'README.md')!r}).read(); out.append('read')\n"
+            "    except OSError:\n        out.append('no-read')\n"
             "    return out\n")
         got = [i.value.strip() for i in call(probe, "tests")]
         eq(got[0], "no-token", "model-written code must not see the team key")
-        if sandbox_prefix():
-            eq(got[1:], ["no-net", "no-write"], "sandbox")
+        from hacker.scripts import sandbox_kind
+        if sandbox_kind() in ("sandbox-exec", "bwrap"):
+            eq(got[1:], ["no-net", "no-write", "no-read"], "sandbox (network, writes, project files)")
+        elif sandbox_prefix():
+            eq(got[1], "no-net", "network namespace")
         else:
             print("      (no sandbox on this machine: only the environment is checked)")
         r = run_cmd(["/usr/bin/env"], "", cpu_limit=1.0)
