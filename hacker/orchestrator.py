@@ -1,8 +1,10 @@
 """Pipeline for one problem and for the whole problem set."""
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -12,10 +14,10 @@ from .config import SETTINGS
 from .judge import Judge
 from .llm import LLM
 from .problem import Problem
-from .strategies import (STOP, Context, build_checker, build_generator, build_validator, load_found, load_slow,
-                         maybe_repair_validator, revalidate_found, samples, stress, targeted)
+from .strategies import (STOP, Context, build_checker, build_generator, build_validator, claim_out, load_found,
+                         load_slow, maybe_repair_validator, revalidate_found, samples, stress, targeted)
 
-__all__ = ["load_found", "solve_problem", "run_all", "summary", "print_summary"]
+__all__ = ["load_found", "solve_problem", "run_all", "run_final", "summary", "print_summary"]
 
 
 def _guard(ctx: Context, stage: str, fn, *args):
@@ -34,6 +36,11 @@ def _guard(ctx: Context, stage: str, fn, *args):
 def solve_problem(p: Problem, llm: LLM, run_dir: Path, out_dir: Path, force: bool,
                   fresh_assets: bool = False) -> Context | None:
     t0 = time.monotonic()
+    try:  # out/<pid>/ of a different problem with the same id (e.g. the online stage's) must not be reused
+        claim_out(out_dir, p, log=lambda m: print(m, flush=True))
+    except OSError as exc:
+        print(f"[{p.id}] cannot prepare {out_dir / p.id}: {exc}", flush=True)
+        return None
     try:
         judge = Judge(p)
     except Exception as exc:  # noqa: BLE001 - reference solution does not compile
@@ -95,17 +102,29 @@ def solve_problem(p: Problem, llm: LLM, run_dir: Path, out_dir: Path, force: boo
 
 
 def run_all(problems: list[Problem], run_id: str | None = None, force: bool = False,
-            submit: bool = False, fresh_assets: bool = False) -> Path:
+            submit: bool = False, fresh_assets: bool = False, deadline: float | None = None,
+            use_official: bool = True) -> Path:
+    """`deadline` (time.monotonic()): from then on no new model requests and every stage winds down;
+    `use_official=False`: attack pairs the server already counts as hacked too (the final needs a test for each)."""
     run_id = run_id or time.strftime("%Y%m%d-%H%M%S")
     run_dir = SETTINGS.runs_dir / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     llm = LLM(log_dir=run_dir / "llm")
     STOP.clear()
+    timer = None
+    if deadline is not None:
+        def time_is_up() -> None:
+            print("[run] time budget is over: no new model requests, stages stop at their next check", flush=True)
+            STOP.set()
+            llm.stop("time budget is over")
+        timer = threading.Timer(max(0.0, deadline - time.monotonic()), time_is_up)
+        timer.daemon = True
+        timer.start()
     from .scripts import sandbox_description
     print(f"[run] model-written code: {sandbox_description()}", flush=True)
     if not SETTINGS.llm_base_url.startswith("mock:"):
         print(llm.usage_line(), flush=True)
-        if not force:  # pairs a teammate (or an earlier run) already got counted cost nothing more
+        if not force and use_official:  # pairs a teammate (or an earlier run) already got counted cost nothing more
             from .submit import refresh_official
             hacked = refresh_official(log=lambda m: None)
             print("[progress] " + (f"officially hacked, skipped: {', '.join(sorted(hacked)) or 'none'}"
@@ -140,6 +159,8 @@ def run_all(problems: list[Problem], run_id: str | None = None, force: bool = Fa
         llm.stop("interrupted by user")
         pool.shutdown(wait=False, cancel_futures=True)
     finally:
+        if timer is not None:
+            timer.cancel()
         try:
             if submitter is not None:
                 submitter.finish()  # final flush of everything found
@@ -166,6 +187,58 @@ def run_all(problems: list[Problem], run_id: str | None = None, force: bool = Fa
     if llm.disabled:
         print(f"WARNING: LLM was disabled during the run: {llm.disabled}")
     return run_dir
+
+
+def run_final(problems: list[Problem], dest: Path, time_budget: float | None = None, grace: float = 60.0,
+              quick_pass: bool = True, interval: float = 30.0, run_id: str | None = None,
+              fresh_assets: bool = False) -> None:
+    """The final: exactly one test per wrong solution in `dest`, written at once (samples) and kept current while
+    the pipeline runs. A quick pass over every problem first (validator, samples, stress; no analysis rounds), so
+    no problem waits for the analysis of another, then the full pipeline. After `time_budget` seconds no new model
+    requests are sent; `grace` seconds later the tests are written and the process exits even if a model request
+    is still in flight."""
+    from .export import AutoExporter
+    deadline = time.monotonic() + time_budget if time_budget else None
+    run_id = run_id or time.strftime("%Y%m%d-%H%M%S")
+    exporter = AutoExporter(problems, dest, interval)
+    first = exporter.export_now(log=lambda m: None) or {}
+    print(f"[final] {sum(1 for t in first.values() if t.get('source') != 'none')} tests for {len(first)} wrong "
+          f"solutions in {dest} from the start, kept current every {interval:g}s"
+          + (f"; time budget {time_budget:g}s, then {grace:g}s to wind down" if deadline else ""), flush=True)
+    exporter.start()
+    watchdog = None
+    if deadline is not None:
+        def hard_stop() -> None:
+            print("[final] wind-down time is over: writing the tests and exiting", flush=True)
+            exporter.finish()
+            try:
+                print_summary(problems)
+            except Exception:  # noqa: BLE001
+                pass
+            atexit._run_exitfuncs()  # temporary directories of model-written code
+            os._exit(0)  # a model request may still be in flight: do not wait for it
+        watchdog = threading.Timer(max(0.0, deadline + grace - time.monotonic()), hard_stop)
+        watchdog.daemon = True
+        watchdog.start()
+    rounds = SETTINGS.analysis_rounds
+    try:
+        if quick_pass and rounds > 0:
+            print("[final] pass 1/2: validator, samples and stress for every problem", flush=True)
+            SETTINGS.analysis_rounds = 0
+            try:
+                run_all(problems, run_id=f"{run_id}-quick", fresh_assets=fresh_assets, deadline=deadline,
+                        use_official=False)
+            finally:
+                SETTINGS.analysis_rounds = rounds
+            fresh_assets = False  # the full pass reuses the validator and generators the quick pass verified
+        if deadline is None or time.monotonic() < deadline:
+            if quick_pass and rounds > 0:
+                print("[final] pass 2/2: the full pipeline for the pairs still open", flush=True)
+            run_all(problems, run_id=run_id, fresh_assets=fresh_assets, deadline=deadline, use_official=False)
+    finally:
+        if watchdog is not None:
+            watchdog.cancel()
+        exporter.finish()
 
 
 def summary(problems: list[Problem]) -> dict[str, dict[str, str]]:

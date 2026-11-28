@@ -9,9 +9,12 @@ build/
 runs/
 out/
 submission*.zip
-selftest/.out/
-selftest/.runs/
+final_tests/
+final_out/
+selftest/.out*/
+selftest/.runs*/
 selftest/.build/
+selftest/.final*
 __pycache__/
 *.pyc
 *.orig

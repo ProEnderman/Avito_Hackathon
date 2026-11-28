@@ -11,11 +11,14 @@
   reject PAIR...             the official judge did not accept these pairs: archive their tests, re-attack
   client ARGS...             any other client.py command, e.g. `client problems` (HACK_SERVER: other server)
   pack                       build submission.zip from out/ without uploading
+  final [--time-budget 2h]   the final: one test per wrong solution in final_tests/, kept current during the run
+  export                     write one test per wrong solution to final_tests/ from out/ (no model calls)
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -203,6 +206,48 @@ def cmd_pack(args) -> None:
     pack(Path(args.dest), args.include_unconfirmed, _set(args.only), _set(args.pairs))
 
 
+def _duration(text: str) -> float:
+    """'5400', '90m', '2h', '1h30m', '45s' -> seconds; 'HH:MM' -> seconds until that time today."""
+    text = text.strip().lower()
+    clock = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+    if clock:
+        now = time.localtime()
+        left = (int(clock.group(1)) - now.tm_hour) * 3600 + (int(clock.group(2)) - now.tm_min) * 60 - now.tm_sec
+        if left <= 0:
+            sys.exit(f"--time-budget {text}: that time is already past today")
+        return float(left)
+    m = re.fullmatch(r"(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s?)?", text)
+    if not text or not m:
+        sys.exit(f"--time-budget: expected e.g. 5400, 90m, 2h, 1h30m or 17:30, got {text!r}")
+    h, mi, s = (float(g) if g else 0.0 for g in m.groups())
+    return h * 3600 + mi * 60 + s
+
+
+def cmd_final(args) -> None:
+    _warn_keys()
+    from .orchestrator import run_final
+    if args.out:
+        SETTINGS.out_dir = Path(args.out)
+    elif "OUT_DIR" not in os.environ:  # never mix with out/ of the online stage (same problem ids, other problems)
+        SETTINGS.out_dir = ROOT / "final_out"
+    print(f"[final] working directory for tests, validators and history: {SETTINGS.out_dir}", flush=True)
+    if args.stress_seconds is not None:
+        SETTINGS.stress_seconds = args.stress_seconds
+    if args.rounds is not None:
+        SETTINGS.analysis_rounds = args.rounds
+    budget = _duration(args.time_budget) if args.time_budget else None
+    run_final(_problems(args), Path(args.dest), time_budget=budget, grace=args.grace,
+              quick_pass=not args.no_quick_pass, interval=args.export_interval, run_id=args.run_id,
+              fresh_assets=args.fresh_assets)
+
+
+def cmd_export(args) -> None:
+    from .export import describe, export
+    _load_limits()
+    dest = Path(args.dest)
+    print(describe(export(_problems(args), dest, out_dir=Path(args.out) if args.out else None), dest))
+
+
 def cmd_summary(args) -> None:
     _load_limits()
     if not SETTINGS.llm_base_url.startswith("mock:"):
@@ -329,6 +374,29 @@ def main() -> None:
     k.add_argument("--dest", default=str(ROOT / "submission.zip"))
     k.add_argument("--include-unconfirmed", action="store_true")
     k.set_defaults(fn=cmd_pack)
+
+    fi = add("final", help="the final: exactly one test per wrong solution in --dest, kept current during the run")
+    fi.add_argument("--dest", default=str(ROOT / "final_tests"), help="directory for <pair>.in + manifest.json")
+    fi.add_argument("--out", help="working directory (default final_out/, or OUT_DIR if set): never out/ of the "
+                                  "online stage, whose problem ids are the same")
+    fi.add_argument("--time-budget", metavar="DURATION",
+                    help="e.g. 2h, 90m, 1h30m, 5400 or 17:30: then no new model requests, the run winds down")
+    fi.add_argument("--grace", type=float, default=60.0,
+                    help="seconds after the time budget to wind down before the tests are written and the "
+                         "process exits (default 60)")
+    fi.add_argument("--no-quick-pass", action="store_true",
+                    help="skip the first pass (validator, samples, stress for every problem before any analysis)")
+    fi.add_argument("--export-interval", type=float, default=30.0, help="seconds between updates of --dest")
+    fi.add_argument("--rounds", type=int, help="targeted analysis rounds per wrong solution")
+    fi.add_argument("--stress-seconds", type=float)
+    fi.add_argument("--fresh-assets", action="store_true")
+    fi.add_argument("--run-id")
+    fi.set_defaults(fn=cmd_final)
+
+    ex = add("export", help="write exactly one test per wrong solution to --dest from out/ (no model calls)")
+    ex.add_argument("--dest", default=str(ROOT / "final_tests"))
+    ex.add_argument("--out", help="where the tests were found (default OUT_DIR or out/; after `final`: final_out)")
+    ex.set_defaults(fn=cmd_export)
 
     args = ap.parse_args(argv)
     for name, default in (("problems", str(ROOT / "problems")), ("only", None), ("pairs", None),

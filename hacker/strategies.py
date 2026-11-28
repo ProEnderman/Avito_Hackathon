@@ -112,6 +112,35 @@ class Found:
         return "~" if self.platform_risk else "!" if self.disputed else "u"
 
 
+def problem_fingerprint(p: Problem) -> str:
+    """Identifies the problem behind out/<pid>/: the author's solution (an edited statement, e.g. a new time
+    limit, keeps what was found; a different problem under the same id never has the same author's solution)."""
+    return hashlib.sha1(p.correct.source.encode()).hexdigest()
+
+
+def out_belongs(out_dir: Path, p: Problem) -> bool:
+    """False when out/<pid>/ was made for a different problem with the same id (say, the online stage's problem 1
+    and the final's problem 1): its tests, validator and history must not be used. Unmarked dirs are adopted."""
+    try:
+        data = json.loads((out_dir / p.id / "problem.json").read_text(encoding="utf-8"))
+        return data.get("fingerprint") == problem_fingerprint(p)
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
+def claim_out(out_dir: Path, p: Problem, log=print) -> None:
+    """Move a foreign out/<pid>/ to out/_other/ and mark out/<pid>/ with this problem's fingerprint."""
+    d = out_dir / p.id
+    if d.exists() and not out_belongs(out_dir, p):
+        stale = out_dir / "_other" / f"{p.id}-{time.strftime('%Y%m%d-%H%M%S')}"
+        stale.parent.mkdir(parents=True, exist_ok=True)
+        d.rename(stale)
+        log(f"[{p.id}] {d} was made for a different problem with this id (another author's solution): "
+            f"moved to {stale}, starting from scratch")
+    atomic_write(d / "problem.json", json.dumps({"id": p.id, "title": p.title, "fingerprint": problem_fingerprint(p)},
+                                                ensure_ascii=False))
+
+
 def load_found(out_dir: Path, pid: str) -> dict[str, Found]:
     found = {}
     for meta in (out_dir / pid).glob("*.json"):

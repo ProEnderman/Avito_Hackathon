@@ -647,6 +647,97 @@ def llm_token_budget():
         SETTINGS.llm_token_budget = old
 
 
+@test
+def final_export():
+    """The final takes exactly one test per wrong solution: the found counter-test (if it fits the size limit),
+    else the slowest valid test, else the longest sample; a record being rewritten keeps the exported file."""
+    import hashlib
+    from types import SimpleNamespace
+    from hacker import export as ex, strategies
+    saved = SETTINGS.max_test_bytes
+    out, dest = TMP / "out-final", TMP / "final"
+
+    def found(pair: str, text: str, **kw) -> None:
+        d = out / "f1"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{pair}.txt").write_text(text)
+        rec = dict(problem="f1", wrong=pair, verdict="WA", strategy="stress", detail="", confirmed=3, runs=3,
+                   validated=True, size=len(text), found_at=1.0, sha=hashlib.sha1(text.encode()).hexdigest())
+        rec.update(kw)
+        (d / f"{pair}.json").write_text(json.dumps(rec))
+
+    try:
+        SETTINGS.max_test_bytes = 100
+        p = SimpleNamespace(id="f1", samples=[("1\n", "1\n"), ("3\n1 2 3\n", "6\n")],
+                            wrongs=[SimpleNamespace(name=f"f1-{k}") for k in range(1, 6)])
+        found("f1-1", "2\n5 5\n")                     # solid WA
+        found("f1-2", "9\n" * 60)                     # 120 bytes, above the limit: cannot be the answer
+        found("f1-4", "4\n", confirmed=1)             # flagged '?' still beats a sample
+        slow = strategies.slow_path(out, "f1-3")
+        slow.parent.mkdir(parents=True, exist_ok=True)
+        slow.write_text("7\n")
+        slow.with_suffix(".json").write_text('{"cpu": 1.2, "time_limit": 2.0}')
+        logs: list[str] = []
+        tests = ex.export([p], dest, out_dir=out, log=logs.append)
+        eq(sorted(x.name for x in dest.glob("*.in")), [f"f1-{k}.in" for k in range(1, 6)], "one file per wrong")
+        eq((tests["f1-1"]["source"], tests["f1-1"]["solid"], (dest / "f1-1.in").read_text()), ("found", True, "2\n5 5\n"))
+        eq((tests["f1-2"]["source"], (dest / "f1-2.in").read_text()), ("sample", "3\n1 2 3\n"), "the longest sample")
+        eq((tests["f1-3"]["source"], (dest / "f1-3.in").read_text()), ("slow", "7\n"))
+        eq((tests["f1-4"]["source"], tests["f1-4"]["flag"]), ("found", "?"))
+        eq(tests["f1-5"]["source"], "sample")
+        # a new find for f1-5 whose record does not match its file yet (being written): the export stays
+        (out / "f1" / "f1-5.txt").write_text("5\n")
+        (out / "f1" / "f1-5.json").write_text(json.dumps(dict(
+            problem="f1", wrong="f1-5", verdict="RE", strategy="x", detail="", confirmed=3, runs=3, validated=True,
+            size=2, found_at=1.0, sha="0" * 40)))
+        ex.export([p], dest, out_dir=out, log=logs.append)
+        eq((dest / "f1-5.in").read_text(), "3\n1 2 3\n", "a record being rewritten does not replace the export")
+        found("f1-5", "5\n", verdict="RE")
+        tests = ex.export([p], dest, out_dir=out, log=logs.append)
+        eq(((dest / "f1-5.in").read_text(), tests["f1-5"]["verdict"]), ("5\n", "RE"))
+        assert any("f1-5.in: RE (was sample)" in m for m in logs), logs
+        eq(sorted(json.loads((dest / "manifest.json").read_text())["tests"]), [f"f1-{k}" for k in range(1, 6)])
+        assert "1 TLE bets" in ex.describe(tests, dest), ex.describe(tests, dest)
+    finally:
+        SETTINGS.max_test_bytes = saved
+
+
+@test
+def foreign_out_dir():
+    """out/<pid>/ made for a different problem with the same id (the online stage's problem 1 and the final's
+    problem 1) is never used: export ignores it, the pipeline moves it to out/_other/. Unmarked dirs are adopted."""
+    import hashlib
+    from types import SimpleNamespace
+    from hacker import export as ex, strategies
+    out, dest = TMP / "out-foreign", TMP / "final-foreign"
+
+    def problem(author: str):
+        return SimpleNamespace(id="g1", title="g", statement="", correct=SimpleNamespace(source=author),
+                               samples=[("1\n", "1\n")], wrongs=[SimpleNamespace(name="g1-1")])
+
+    old, new = problem("print(1)  # online stage"), problem("print(2)  # final")
+    d = out / "g1"
+    d.mkdir(parents=True)
+    (d / "g1-1.txt").write_text("5 5\n")
+    (d / "g1-1.json").write_text(json.dumps(dict(
+        problem="g1", wrong="g1-1", verdict="WA", strategy="x", detail="", confirmed=3, runs=3, validated=True,
+        size=4, found_at=1.0, sha=hashlib.sha1(b"5 5\n").hexdigest())))
+    assert strategies.out_belongs(out, new), "an unmarked dir (made before fingerprints) is adopted"
+    strategies.claim_out(out, old, log=lambda m: None)
+    eq(ex.export([old], dest, out_dir=out, log=lambda m: None)["g1-1"]["source"], "found")
+    assert not strategies.out_belongs(out, new)
+    eq(ex.export([new], dest, out_dir=out, log=lambda m: None)["g1-1"]["source"], "sample", "a foreign find")
+    eq((dest / "g1-1.in").read_text(), "1\n")
+    msgs: list[str] = []
+    strategies.claim_out(out, new, log=msgs.append)
+    assert msgs and "different problem" in msgs[0], msgs
+    eq(sorted(x.name for x in (out / "g1").iterdir()), ["problem.json"], "the new problem starts from scratch")
+    eq(len(list((out / "_other").glob("g1-*/g1-1.txt"))), 1, "the old data is kept aside")
+    eq([m.name for m in out.glob("*/*.json") if "wrong" in json.loads(m.read_text())], [],
+       "nothing aside is ever collected for upload")
+    assert strategies.out_belongs(out, new)
+
+
 def main() -> int:
     failed = 0
     for fn in TESTS:

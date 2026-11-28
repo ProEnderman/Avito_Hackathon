@@ -1,0 +1,33 @@
+# Self-test on x86-64 Linux (the final runs the system on a Linux VM): toy problems and canned model answers only,
+# no secrets, no contest server, no model API.
+name: selftest
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  linux:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            python: "3.10"
+          - os: ubuntu-24.04
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: bubblewrap (isolation of model-written code)
+        run: sudo apt-get update -q && sudo apt-get install -y -q bubblewrap
+      - name: toolchain and sandbox
+        env:
+          LLM_BASE_URL: "mock:selftest/mock"
+        run: |
+          g++ --version | head -1
+          python3 --version
+          python3 -m hacker --problems selftest/problems check --no-llm
+      - name: selftest
+        run: ./selftest/run.sh
