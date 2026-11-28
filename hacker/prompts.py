@@ -180,6 +180,10 @@ Write a Python 3 module with two functions:
 1. `gen(rng: random.Random, size: str) -> str` — returns ONE random VALID input as a string.
 {SIZES}
    Use only `rng` for randomness. {GEN_FOCUS.get(focus, focus)}
+   If the statement guarantees that a solution exists (a valid tournament, a connected graph, consistent
+   data), build a random valid SOLUTION first and derive the input from it, so every input is valid.
+   In "tiny" and "small" also produce the special cases of the statement (answers -1 or 0, impossible or
+   contradictory data) and many equal values.
 
 2. `enumerate_small() -> list[str]` — an EXHAUSTIVE list (at most 2000 items) of all valid inputs with
    the smallest parameters (brute-force enumeration of tiny cases).
@@ -201,8 +205,25 @@ Fix the module (keep both functions) and answer with the full corrected code in 
 
 FOCUS = {
     "general": (
-        "Find the bug that makes the wrong solution produce a WRONG ANSWER or a RUNTIME ERROR. "
-        "Compare it line by line with the statement and the reference solution."
+        "Find an input on which the WRONG solution prints a WRONG ANSWER or crashes (RUNTIME ERROR).\n"
+        "Step 1. List every check, guard and special output of the REFERENCE (impossible or contradictory "
+        "data, answers -1/0, n=1, empty answer, limits it raises such as sys.setrecursionlimit or "
+        "sys.set_int_max_str_digits) and say whether the WRONG solution has it. A missing one is a bug: build "
+        "an input that needs it.\n"
+        "Step 2. Inspect the WRONG solution for the classic bugs:\n"
+        "- a special-case branch or early exit (if x == y: print ...) that skips checks done elsewhere; "
+        "try/except that prints a constant; hard-coded magic numbers;\n"
+        "- a constant bound smaller than the statement allows (loop ranges, array sizes, precomputed tables, "
+        "caps like range(10000) or z = 300): test just beyond it;\n"
+        "- copy-paste asymmetry: a variable used where its twin was meant (start/end, hours/minutes, x/y, "
+        "i/j): test where the twins differ;\n"
+        "- DP: wrong initial state, 'set once' instead of max/min, wrong loop bounds, negative indices (Python "
+        "wraps them silently);\n"
+        "- greedy or floating-point shortcuts where the reference is exact: tiny inputs with ties and close "
+        "ratios;\n"
+        "- integer overflow (int32 products, int64 sums), truncating division, Python int() over 4300 digits, "
+        "recursion depth.\n"
+        "Simulate the wrong solution by hand on each input to make sure its output differs from the reference."
     ),
     "tle": (
         "Focus on TIME LIMIT (an exploding structure also breaks the MEMORY LIMIT, which counts too). "
@@ -241,7 +262,11 @@ FOCUS = {
         "overflow (int32 2^31-1, int64 2^63-1), zero/one/equal elements, empty answers, special cases "
         "described in the statement, precision issues, off-by-one in loops and comparisons. If the input "
         "has several test cases: a large case followed by small ones (state not reset), many identical "
-        "cases, the maximum number of minimal cases."
+        "cases, the maximum number of minimal cases.\n"
+        "Also: inputs where nothing fits or the answer is 0 or empty; inputs for which the statement "
+        "prescribes a special output (-1, 0, impossible, contradictory data). Geometry: the point exactly on a "
+        "vertex or an edge, horizontal and vertical edges, concave polygons, a ray through a vertex, collinear "
+        "points, degenerate shapes (n = 1, 2), the point outside on each side."
     ),
     "rethink": (
         "All previous hypotheses failed. Re-read the wrong solution from scratch, simulate it by hand on "
