@@ -128,6 +128,10 @@ class Settings:
     cxx: str = field(default_factory=lambda: _env("CXX", _find_cxx()))
     cxx_flags: str = field(default_factory=lambda: _env("CXX_FLAGS", "-O2 -std=c++17"))
     python: str = field(default_factory=lambda: _env("SOLUTION_PYTHON", "python3"))
+    # Python solutions run with this int<->str digit limit (PYTHONINTMAXSTRDIGITS). Python 3.11+ limits int(str)
+    # to 4300 digits by default, but the contest judge runs without that limit (it rejected every such RE), so
+    # "0" (no limit) makes local verdicts match the judge. Empty = the interpreter's own default.
+    py_int_max_str_digits: str = field(default_factory=lambda: _env("PY_INT_MAX_STR_DIGITS", "0"))
 
     # --- judging ---
     # A run counts as TLE only if local CPU time exceeds time_limit * tle_factor.

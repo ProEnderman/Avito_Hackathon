@@ -261,6 +261,14 @@ def _has_exited(pid: int) -> bool:
         return False
 
 
+def _solution_env() -> dict[str, str]:
+    """clean_env() plus the settings that make local runs behave like the judge's (see py_int_max_str_digits)."""
+    env = clean_env()
+    if SETTINGS.py_int_max_str_digits != "":
+        env["PYTHONINTMAXSTRDIGITS"] = SETTINGS.py_int_max_str_digits
+    return env
+
+
 def run_cmd(
     cmd: list[str],
     stdin: str,
@@ -281,7 +289,7 @@ def run_cmd(
         start = time.monotonic()
         try:
             proc = _RusagePopen(_wrap_with_limits(cmd, cpu_limit, memory_mb), stdin=fin, stdout=w_out,
-                                stderr=w_err, cwd=cwd, start_new_session=True, env=clean_env())
+                                stderr=w_err, cwd=cwd, start_new_session=True, env=_solution_env())
         except BaseException:
             os.close(r_out)
             os.close(r_err)
