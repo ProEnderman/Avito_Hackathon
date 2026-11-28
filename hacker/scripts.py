@@ -24,6 +24,12 @@ _HOME_SECRETS = (".ssh", ".gnupg", ".aws", ".azure", ".config", ".docker", ".kub
                  ".claude", ".pypirc", "Library/Keychains")
 
 
+# Model-written helpers (tests, generators, validators) handle numbers of thousands of digits, and Python 3.11+
+# refuses int <-> str conversions longer than 4300 digits. -I (isolated mode) ignores PYTHON* environment
+# variables, so the limit is lifted on the command line (older interpreters ignore an unknown -X option).
+HELPER_PY_FLAGS = ("-X", "int_max_str_digits=0")
+
+
 def clean_env() -> dict[str, str]:
     """Environment for code we did not write (model helpers, solutions): no secrets. HACK_TOKEN and the
     other keys from .env live in os.environ of the orchestrator and must never reach that code."""
@@ -121,7 +127,7 @@ def _probe(prefix: tuple[str, ...], stage: Path) -> bool:
     try:
         mod = stage / "probe_helper.py"
         mod.write_text("def validate(inp):\n    assert inp == 'ok'\n")
-        r = subprocess.run([*prefix, sys.executable, "-I", str(_driver_path()), str(mod), "validate"],
+        r = subprocess.run([*prefix, sys.executable, "-I", *HELPER_PY_FLAGS, str(_driver_path()), str(mod), "validate"],
                            input=json.dumps({"tests": ["ok", "no"], "job_seconds": 5, "budget": 20}),
                            capture_output=True, text=True, timeout=60, env=clean_env(), cwd=stage)
         res = [m for m in _messages(r.stdout) if "k" in m]
@@ -200,7 +206,7 @@ def call(module: Path, mode: str, payload: dict | None = None, budget: float = 6
     timeout = budget + job + 30  # the driver stops on its own well before this; this is the last resort
     try:
         res = subprocess.run(
-            [*sandbox_prefix(), sys.executable, "-I", str(_driver_path()), str(_stage(module)), mode],
+            [*sandbox_prefix(), sys.executable, "-I", *HELPER_PY_FLAGS, str(_driver_path()), str(_stage(module)), mode],
             input=json.dumps(dict(payload or {}, job_seconds=job, budget=budget, cpu_seconds=timeout)),
             capture_output=True,
             text=True,

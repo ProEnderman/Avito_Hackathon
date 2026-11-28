@@ -182,6 +182,7 @@ class Context:
         self.validator_evidence: tuple[str, str] | None = None
         self.validator_repaired = False
         self.validator_disputed = False
+        self._baselines: dict[str, tuple[float, float]] = {}  # wrong -> (its cpu, reference cpu) on the smallest sample
         # Set by the orchestrator once this run has tried (and possibly failed) to get a validator / checker.
         self.validator_settled = False
         self.checker_settled = False
@@ -382,7 +383,9 @@ class Context:
             if code is None and getattr(text, "truncated", False):
                 err = "answer cut off at max_tokens"
                 # Keep the reasoning before the code (e.g. the hypotheses): the retry should build on it.
-                prose = str(text).split("```", 1)[0].strip()[:1500]
+                # The conclusions (e.g. the computed input budget) come at the end of the reasoning: keep the tail.
+                prose = str(text).split("```", 1)[0].strip()
+                prose = prose if len(prose) <= 1500 else "... " + prose[-1500:]
                 feedback = ("\n\n## Your previous answer was cut off at the length limit\n"
                             + (f"Its reasoning, build on it:\n{prose}\n\n" if prose else "")
                             + f"Answer again with ONLY the complete ```python block defining `{required}`, no "
@@ -936,28 +939,62 @@ def _stress_batch(ctx: Context, pool: ThreadPoolExecutor, batch: list[str], aliv
 
 # ============================================================================ targeted analysis
 
-def _resources(o: Outcome, ref: RunResult | None, limit: float) -> str:
-    """Time and memory of the wrong solution next to the reference: tells the model which idea is 'warm'."""
+def baseline(ctx: Context, wrong: Solution) -> tuple[float, float]:
+    """CPU seconds of the wrong solution and of the reference on the smallest statement sample: the fixed start-up
+    cost (precomputed tables, interpreter start) that every test pays. Measured once per wrong solution."""
+    with ctx._lock:
+        hit = ctx._baselines.get(wrong.name)
+    if hit is not None:
+        return hit
+    result = (0.0, 0.0)
+    samples = sorted((inp for inp, _ in ctx.p.samples), key=len)
+    if samples:
+        ref = ctx.judge.expected(samples[0])
+        run = ctx.judge._run_wrong(wrong, samples[0])
+        if ref.ok and run.verdict == "OK":
+            result = (run.cpu, ref.cpu)
+    with ctx._lock:
+        ctx._baselines[wrong.name] = result
+    return result
+
+
+def _resources(o: Outcome, ref: RunResult | None, limit: float, base: tuple[float, float] = (0.0, 0.0),
+               size: int = 0, input_limit: int | None = None) -> str:
+    """Time and memory of the wrong solution next to the reference, with the fixed start-up cost taken out, so
+    the model sees which part of the time its input controls and whether scaling that input can pass the
+    threshold."""
     if ref is None:
         return f"cpu {o.cpu:.2f}s"
     text = f"cpu {o.cpu:.2f}s vs reference {ref.cpu:.2f}s"
+    fixed_w, fixed_r = base
+    var_w, var_r = max(0.0, o.cpu - fixed_w), max(0.0, ref.cpu - fixed_r)
     hot = []
-    if o.cpu >= 0.05 and o.cpu >= 3 * max(ref.cpu, 0.01):
-        text += f" (x{o.cpu / max(ref.cpu, 0.01):.0f})"
-        hot.append(f"time {o.cpu:.2f}s of the {limit:g}s TLE threshold")
+    if fixed_w >= 0.2:
+        text += (f"; {fixed_w:.2f}s of it is a fixed start-up cost (paid even on the smallest sample), "
+                 f"{var_w:.2f}s depends on this input")
+        if size >= 1000 and var_w >= 0.03:
+            text += f" (~{var_w * 100000 / size:.2f}s per 100 KB of such input)"
+    if var_w >= 0.05 and var_w >= 3 * max(var_r, 0.01):
+        text += f"; the input-dependent part is x{var_w / max(var_r, 0.01):.0f} the reference's"
+        hot.append("much heavier than the reference")
+    if input_limit and 1000 <= size < input_limit // 2 and var_w >= 0.03:
+        estimate = fixed_w + var_w * input_limit / size
+        if estimate > limit:
+            hot.append(f"at this rate an input of the maximum size ({input_limit} bytes) would take about "
+                       f"{estimate:.1f}s if the other constraints allow it")
     if o.rss and ref.max_rss_mb:
         text += f", memory {o.rss:.0f}MB vs {ref.max_rss_mb:.0f}MB"
         if o.rss >= 20 and o.rss >= 3 * ref.max_rss_mb:
             hot.append(f"memory x{o.rss / ref.max_rss_mb:.0f}")
     if hot:
-        text += f" — much heavier than the reference ({', '.join(hot)}): SCALE THIS IDEA UP"
+        text += f" — {'; '.join(hot)} (TLE threshold {limit:g}s): SCALE THIS IDEA UP"
     return text
 
 
 def _history_line(i: int, test: str, o: Outcome, has_validator: bool, ref: RunResult | None = None,
-                  limit: float = 0.0) -> str:
+                  limit: float = 0.0, base: tuple[float, float] = (0.0, 0.0), input_limit: int | None = None) -> str:
     if o.status == "PASSED":
-        res = f"did NOT break it ({o.detail}; {_resources(o, ref, limit)})"
+        res = f"did NOT break it ({o.detail}; {_resources(o, ref, limit, base, len(test.encode()), input_limit)})"
     elif o.status == "INVALID":
         res = f"INVALID input: {o.detail[:300]}"
     elif o.status == "UNVERIFIABLE":
@@ -976,6 +1013,9 @@ def _history_line(i: int, test: str, o: Outcome, has_validator: bool, ref: RunRe
 
 
 FOCUS_ORDER = ["general", "edge", "tle", "gen", "rethink", "general", "gen"]
+# Targeted answers carry an analysis plus code: at 4000 tokens they were often cut off before the code, and the
+# retry re-sends the whole prompt (input tokens are the scarce hourly resource, output tokens are plentiful).
+TARGETED_MAX_TOKENS = 8192
 
 
 def _replay_siblings(ctx: Context, wrong: Solution) -> None:
@@ -1053,7 +1093,7 @@ def targeted(ctx: Context, wrong: Solution) -> None:
                             prompts.targeted(ctx.p, wrong, focus, ctx.judge.tle_limit(wrong.name), hist, wa_ok,
                                              input_bytes=ctx.judge.input_limit()),
                             "tests", check, prompts.tests_fix, temperature=temp,
-                            max_tokens=max(SETTINGS.llm_max_tokens, 4000))
+                            max_tokens=max(SETTINGS.llm_max_tokens, TARGETED_MAX_TOKENS))
         for t, v in rejected[:3]:
             history.append(f"- INVALID input `{_head(t, 100)}`: {v.strip()[-160:]}")
         for test in dispute_validator(ctx, wrong, list(all_rejected.items())):
@@ -1073,8 +1113,9 @@ def targeted(ctx: Context, wrong: Solution) -> None:
                 tried.append(h)
             o = ctx.try_break(wrong, test, f"targeted-{focus}-r{rnd}", already_valid=True)
             ref = ctx.judge.expected(test) if o.status == "PASSED" else None  # cached: no extra run
+            base = baseline(ctx, wrong) if ref is not None else (0.0, 0.0)
             history.append(_history_line(len(history) + 1, test, o, ctx.judge.validator is not None, ref,
-                                         ctx.judge.tle_limit(wrong.name)))
+                                         ctx.judge.tle_limit(wrong.name), base, ctx.judge.input_limit()))
             if wrong not in ctx.remaining():
                 break
         # Tests written for this wrong solution often break its siblings too (no extra tokens).

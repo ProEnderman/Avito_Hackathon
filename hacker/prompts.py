@@ -218,6 +218,9 @@ Write a Python 3 module with two functions:
 2. `enumerate_small() -> list[str]` — an EXHAUSTIVE list (at most 2000 items) of all valid inputs with
    the smallest parameters (brute-force enumeration of tiny cases).
 
+`gen` is called thousands of times: every call must be fast (well under 0.1 s), so compute expensive data
+(tables of special values, primes, Fibonacci numbers, ...) once at module level, not inside `gen`.
+
 Every produced input MUST satisfy every constraint and guarantee of the statement, otherwise it is useless.
 `import random` at the top.
 """
@@ -256,36 +259,39 @@ FOCUS = {
         "Simulate the wrong solution by hand on each input to make sure its output differs from the reference."
     ),
     "tle": (
-        "Focus on TIME LIMIT (an exploding structure also breaks the MEMORY LIMIT, which counts too). "
-        "The wrong solution may well print the correct answer: look for WASTED WORK, not for a logic bug.\n"
-        "Step 1. Estimate with NUMBERS, not impressions. For every loop, recursion, queue/stack/heap and "
-        "container operation of the WRONG solution, write how many times it runs as a formula of the input "
-        "parameters, plug in the maximum allowed values, and compare with the reference. Budget: C++ ~3e8 "
-        "simple operations per second, Python ~1e7 (one input() or print() call costs about 50 of them). "
-        "Count fixed start-up work too (precomputing tables up to the maximum): it is paid on every test and "
-        "the per-query work comes on top of it. Drop a hypothesis whose real cost turns out small (e.g. a "
-        "hash table whose buckets really hold 0-1 elements). Name the parameter and the data shape that make "
-        "the total largest.\n"
-        "Step 2. Compare constant factors, not only complexity: the TLE threshold above may be close to the "
-        "time limit, so the same complexity with a 2-3x larger constant can already be enough (per-line I/O "
-        "versus one bulk read, recursion versus loops, lists of lists, big-integer arithmetic, an extra pass, "
-        "a hash set where the reference uses an array).\n"
-        "Step 3. Check the classic sources of blow-up:\n"
-        "- an element can be pushed/visited more than once (no visited mark when pushing, no memoization): "
-        "the work equals the NUMBER OF PATHS or states, which can be exponential;\n"
-        "- per-query or per-vertex work that rescans everything (all edges, all elements) instead of a "
-        "neighbour list or an index; clearing O(MAXN) arrays for every test case;\n"
+        "OBJECTIVE: valid inputs on which the WRONG solution runs out of TIME (or MEMORY: an exploding structure "
+        "counts too) while the REFERENCE stays well within the limits. The wrong solution may well print correct "
+        "answers: look for WASTED WORK, not for a logic bug.\n"
+        "Step 1. Find the exact bottleneck. For every loop, recursion, queue/stack/heap and container operation "
+        "of the WRONG solution write a work formula (iterations, states, calls, comparisons, allocations, the "
+        "cost of each expensive operation), plug in the maximum allowed values and compare with the REFERENCE. "
+        "Count fixed start-up work (precomputing tables up to the maximum): it is paid on every test and the "
+        "per-query work comes on top of it. The budget (C++ ~3e8 simple operations per second, Python ~1e7, one "
+        "input() or print() call ~50 of them) is for estimates only. Drop a hypothesis whose real cost turns out "
+        "small (e.g. a hash table whose buckets really hold 0-1 elements).\n"
+        "Step 2. Compare constant factors, not only complexity: when the TLE threshold is close to the time "
+        "limit, the same complexity with a 2-3x larger constant is enough (per-line I/O versus one bulk read, "
+        "recursion versus loops, lists of lists, big-integer arithmetic, an extra pass, a hash set where the "
+        "reference uses an array).\n"
+        "Step 3. Make the input reach the expensive branch and keep it active: avoid early exits, pruning, "
+        "short-circuit conditions, cache hits, deduplication and amortization that would make the WRONG solution "
+        "fast; read the code before choosing equal or distinct values, hits or misses, sorted or shuffled order.\n"
+        "Step 4. Classic sources of blow-up:\n"
+        "- an element can be pushed/visited more than once (no visited mark when pushing, no memoization): the "
+        "work equals the NUMBER OF PATHS or states, which can be exponential;\n"
+        "- per-query or per-vertex work that rescans everything (all edges, all elements), linear membership "
+        "tests, repeated sorting or rebuilding of a structure; clearing O(MAXN) arrays for every test case;\n"
         "- nested loops whose inner bound depends on the data (equal elements, long common prefixes, sorted "
-        "input);\n"
+        "input, late matches or no matches);\n"
         "- string / big-integer operations whose cost grows with length: concatenation or slicing in a loop, "
-        "comparing long strings, building numbers digit by digit with powers;\n"
+        "comparing long strings, repeated conversion, building numbers digit by digit with powers;\n"
         "- deep recursion (path-like graphs, degenerate trees, long chains of calls): stack overflow or slow "
         "calls;\n"
         "- hash containers (unordered_map/set) with colliding keys; hand-written quicksort on sorted data;\n"
         "- slow I/O: cin without sync_with_stdio(false), endl in a loop, input() per line in Python;\n"
         "- memory: arrays or tables sized n*n or by the value range, a queue/stack/dict that keeps growing, "
         "copies of containers in a loop; every Python object costs 30-100 bytes.\n"
-        "Step 4. Build the inputs from worst-case shapes, scaled to the MAXIMUM the constraints allow:\n"
+        "Step 5. Build the inputs from worst-case shapes, scaled to the MAXIMUM the constraints allow:\n"
         "- graphs: long path, star, dense/complete graph, CHAIN OF DIAMONDS (layers of 2-3 vertices, each "
         "fully connected to the next layer: 2^k shortest paths), grid, two cliques joined by a bridge, deep "
         "tree;\n"
@@ -293,15 +299,18 @@ FOCUS = {
         "- strings and numbers: one letter repeated, long common prefix with distinct tails, periodic "
         "strings, numbers of maximum length;\n"
         "- several test cases: the maximum number of smallest cases, and one maximum case.\n"
-        "Step 5. Respect the size budget. If the total input size is limited (bytes, lines, the sum of n), "
-        "compare the cost PER BYTE of two shapes and take the costlier one: a few huge items (the cost grows "
-        "with their length) versus the maximum number of tiny items (per-line and per-query overhead). "
-        "Compute the byte size of every large input in your code (newlines included) and stay a little below "
-        "the limit.\n"
-        "Return your best idea at 2-3 sizes (about a quarter, a half and the maximum) so the growth of the "
-        "running time can be measured. Aim clearly above the TLE threshold given in the limits (at least "
-        "1.5x it). If an earlier attempt ran much slower or used much more memory than the reference "
-        "without breaking it, SCALE THAT SAME IDEA UP instead of switching to another one."
+        "Step 6. Optimize under ALL constraints at once: count the exact byte size (newlines included) and stay "
+        "a little below the input size limit; respect sums over test cases, counts, ranges and guarantees. Do "
+        "not just maximize n: split the budget between n, queries, value length and the number of cases by the "
+        "cost PER BYTE (a few huge items whose cost grows with length versus the maximum number of tiny items "
+        "with per-line and per-query overhead) and take the allocation with the most expensive work.\n"
+        "Step 7. Use the measured previous attempts: if a valid case made the WRONG solution much slower than "
+        "the REFERENCE without breaking it, keep its data shape and scale the responsible parameter; if it is "
+        "already at the maximum, change the distribution or the order instead of repeating it; if the reference "
+        "also became slow or either solution crashed, reduce that demand and look for a better differential "
+        "bottleneck.\n"
+        "Aim clearly above the TLE threshold given in the limits (at least 1.5x it) with the REFERENCE "
+        "comfortably below its time limit. The harness measures both solutions: never invent timings."
     ),
     "edge": (
         "Focus on BOUNDARIES: minimal and maximal sizes, values at the limits of every range, integer "
@@ -377,6 +386,23 @@ def _verdict_note(wa_ok: bool) -> str:
             "is available), so only a RUNTIME ERROR, TIME LIMIT or MEMORY LIMIT counts.\n")
 
 
+ANSWER = """First, list at most 5 concrete suspicious places in the WRONG solution, one short line each, no long
+explanations. Then write a Python 3 function `tests() -> list[str]` returning 5 to 15 concrete VALID inputs,
+each one aimed at one of your hypotheses (a short comment above it). Build large inputs with loops, never
+write long literal data. Every input must satisfy all constraints of the statement exactly. Do not repeat
+inputs listed in the previous attempts. Keep the whole answer short.
+"""
+
+# A TLE analysis written as prose easily hits the answer length limit before the code: keep it in comments.
+TLE_ANSWER = """Answer with ONLY one ```python code block and no prose outside it: write your analysis as short
+comments. Define `tests() -> list[str]` returning 5 to 15 distinct VALID inputs, the strongest first; give the
+best idea also at about a quarter and a half of the maximum size so the growth of the running time can be
+measured. Above each input put a one-line comment: the bottleneck and the estimated work (not a made-up
+runtime). Build large inputs with loops or joins, never long literals; tests() must finish within a few
+seconds. Every input must satisfy all constraints exactly. Do not repeat inputs listed in the previous attempts.
+"""
+
+
 def targeted(p: Problem, wrong: Solution, focus: str, tle_limit: float, history: str, wa_ok: bool = True,
              input_bytes: int | None = None) -> str:
     hist = f"\n## Previous attempts on this wrong solution\n{history}\n" if history else ""
@@ -388,12 +414,7 @@ def targeted(p: Problem, wrong: Solution, focus: str, tle_limit: float, history:
 ## Task
 {_focus(focus)}
 {_py_hint() if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}
-First, list at most 5 concrete suspicious places in the WRONG solution, one short line each, no long
-explanations. Then write a Python 3 function `tests() -> list[str]` returning 5 to 15 concrete VALID inputs,
-each one aimed at one of your hypotheses (a short comment above it). Build large inputs with loops, never
-write long literal data. Every input must satisfy all constraints of the statement exactly. Do not repeat
-inputs listed in the previous attempts. Keep the whole answer short.
-"""
+{TLE_ANSWER if focus == "tle" else ANSWER}"""
 
 
 def targeted_generator(p: Problem, wrong: Solution, tle_limit: float, history: str, wa_ok: bool = True,
@@ -411,7 +432,8 @@ situations where the WRONG solution behaves differently from the reference one.
 {SIZES}
 If your hypothesis is about running time or memory, make most "large" inputs maximum-size worst cases of
 that shape (within the input size limit) rather than uniformly random ones.
-{_py_hint() if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}We will run it thousands of times and compare both solutions. Use only `rng` for randomness.
+{_py_hint() if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}We will run it thousands of times and compare both solutions, so every call must be fast (well under
+0.1 s): compute expensive data once at module level, not inside `gen`. Use only `rng` for randomness.
 `import random` at the top.
 """
 
