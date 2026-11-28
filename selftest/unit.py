@@ -141,6 +141,155 @@ def runner_verdicts():
 
 
 @test
+def slowest_tests():
+    from types import SimpleNamespace
+    from hacker import strategies, submit
+    from hacker.judge import Outcome
+    saved = SETTINGS.out_dir
+    SETTINGS.out_dir = out = TMP / "out-slow"
+    try:
+        ref = SimpleNamespace(ok=True, cpu=0.1)
+        alone = {"2\n": 1.5, "3\n": 1.1, "5\n": 1.8, "6\n": 1.3, "7\n": 1.7, "8\n": 1.2}
+
+        def context():
+            ctx = strategies.Context.__new__(strategies.Context)
+            ctx.p, ctx.out, ctx._lock, ctx._slow = SimpleNamespace(id="s9", time_limit=2.0), out, threading.Lock(), {}
+            ctx._slow_lock, ctx._slow_measures = threading.Lock(), {}
+            ctx.judge = SimpleNamespace(expected=lambda t: ref, validate=lambda ts: [None] * len(ts),
+                                        validator=object())
+            ctx.event = lambda *a, **k: None
+            ctx._alone_cpu = lambda w, t: alone.get(t, 0.0)  # "measured alone on the machine"
+            return ctx
+
+        ctx, w = context(), SimpleNamespace(name="s9-1")
+        ctx.note_slow(w, "1\n", Outcome("PASSED", cpu=0.5), "t")  # under half of the time limit: not kept
+        assert strategies.load_slow(out, "s9-1") is None
+        ctx.note_slow(w, "2\n", Outcome("PASSED", cpu=1.5), "t")
+        ctx.note_slow(w, "3\n", Outcome("PASSED", cpu=1.2), "t")                  # faster: the slower one stays
+        ctx.note_slow(w, "4\n", Outcome("BROKEN", "WA", cpu=1.9, confirmed=1), "t")  # a real break is no candidate
+        ref.cpu = 1.5
+        ctx.note_slow(w, "5\n", Outcome("PASSED", cpu=1.9), "t")                  # the reference is slow too
+        ref.cpu = 0.1
+        context().note_slow(w, "6\n", Outcome("PASSED", cpu=1.4), "t")            # a new run reads the best from disk
+        eq((strategies.slow_path(out, "s9-1").read_text(), strategies.load_slow(out, "s9-1")["cpu"]), ("2\n", 1.5),
+           "the slowest valid non-breaking test is kept")
+        context().note_slow(w, "7\n", Outcome("BROKEN", "TLE", cpu=1.7, confirmed=0), "t")  # unconfirmed TLE: slow
+        eq(strategies.slow_path(out, "s9-1").read_text(), "7\n", "an unconfirmed TLE replaces a faster candidate")
+        context().note_slow(w, "8\n", Outcome("PASSED", cpu=1.95), "t")  # slower under load, faster alone: no
+        eq((strategies.slow_path(out, "s9-1").read_text(), strategies.load_slow(out, "s9-1")["cpu"]), ("7\n", 1.7),
+           "candidates are compared by the time measured alone")
+        msgs: list[str] = []
+        submit.submit_slowest(pairs={"s9-1"}, dry_run=True, log=msgs.append)
+        assert any("would upload" in m and "s9-1.in" in m for m in msgs), msgs
+    finally:
+        SETTINGS.out_dir = saved
+
+
+@test
+def slowest_watch_uploads():
+    from hacker import strategies, submit
+    saved = SETTINGS.out_dir, submit.client
+    SETTINGS.out_dir = out = TMP / "out-watch"
+    keys: list[str] = []
+
+    def fake_client(*args, timeout=120):
+        if args[0] == "submit":
+            keys.append(str(args[3]))
+            return True, {"submission_id": f"00000000-0000-4000-8000-{len(keys):012d}"}
+        return True, {}
+
+    def age():  # pretend the last upload happened two minutes ago
+        st = submit.load_state()
+        st["slow"]["w9-1"]["ts"] -= 120
+        submit._save_state(st)
+        return st["slow"]["w9-1"]
+
+    try:
+        submit.client = fake_client
+        path = strategies.slow_path(out, "w9-1")
+        path.parent.mkdir(parents=True)
+        path.write_text("5\n")
+        strategies.OFFICIAL_HACKED.discard("w9-1")
+        submit.LAST_PROGRESS.clear()
+
+        def run():
+            return len(submit.submit_slowest(pairs={"w9-1"}, again_after=60, max_uploads=3, quiet=True,
+                                             log=lambda m: None))
+
+        eq(run(), 1, "first upload")
+        eq(run(), 0, "not again within again_after")
+        submit.LAST_PROGRESS.update(pending_submissions=[age()["submission"]])
+        eq(run(), 0, "not while the previous upload is being judged")
+        submit.LAST_PROGRESS.clear()
+        eq(run(), 1, "again once judged and old enough")
+        assert keys[0] != keys[1], "a repeated upload needs a new idempotency key"
+        age()
+        eq(run(), 1, "third upload")
+        age()
+        eq(run(), 0, "at most max_uploads")
+        submit.LAST_PROGRESS.update(pending_submissions=[age()["submission"]])
+        eq(len(submit.submit_slowest(pairs={"w9-1"}, again_after=60, max_uploads=0, quiet=True, wait_judged=False,
+                                     log=lambda m: None)), 1, "no limit, even while judged when asked")
+        st = submit.load_state()
+        st["slow"]["w9-1"].update(count=0, capped=False)
+        submit._save_state(st)
+        strategies.OFFICIAL_HACKED.add("w9-1")
+        eq(run(), 0, "never after HACKED")
+    finally:
+        SETTINGS.out_dir, submit.client = saved
+        strategies.OFFICIAL_HACKED.discard("w9-1")
+        submit.LAST_PROGRESS.clear()
+
+
+@test
+def slow_test_set_aside():
+    """A kept slow test the current validator rejects leaves the upload namespace with its meta, and only the
+    canonical <pair>.in of a pair is ever uploaded (older versions left <pair>.invalid-HHMMSS.in behind)."""
+    from types import SimpleNamespace
+    from hacker import prompts, strategies, submit
+    saved = SETTINGS.out_dir, SETTINGS.py_int_max_str_digits
+    SETTINGS.out_dir = out = TMP / "out-aside"
+    try:
+        path = strategies.slow_path(out, "a9-1")
+        path.parent.mkdir(parents=True)
+        path.write_text("7\n")
+        path.with_suffix(".json").write_text('{"cpu": 1.5, "cpu_alone": 1.5, "time_limit": 2.0}')
+        (path.parent / "a9-1.invalid-101010.in").write_text("8\n")  # left by an older version
+        ctx = strategies.Context.__new__(strategies.Context)
+        ctx.p, ctx.out, ctx._slow, ctx._slow_lock = SimpleNamespace(id="a9", time_limit=2.0), out, {}, threading.Lock()
+        ctx.judge = SimpleNamespace(validate=lambda ts: ["n is out of range"] * len(ts), validator=object())
+        ctx.event, ctx.log = (lambda *a, **k: None), (lambda m: None)
+        eq(ctx._slow_state(SimpleNamespace(name="a9-1")), [0.0, 0.0], "an invalid kept test is forgotten")
+        assert not path.exists() and strategies.load_slow(out, "a9-1") is None
+        assert not list(path.parent.glob("*.json")), "the meta goes with the test"
+        msgs: list[str] = []
+        submit.submit_slowest(dry_run=True, log=msgs.append)
+        assert not any("would upload" in m for m in msgs), msgs
+        SETTINGS.py_int_max_str_digits = "0"
+        assert not prompts._int_limit_active()
+        SETTINGS.py_int_max_str_digits = "5000"
+        assert prompts._int_limit_active(), "any value but 0 keeps a digit limit"
+    finally:
+        SETTINGS.out_dir, SETTINGS.py_int_max_str_digits = saved
+
+
+@test
+def test_size_limit():
+    from hacker.judge import size_error
+    assert size_error("5\n" + "1 " * 1000) is None
+    err = size_error("9" * (SETTINGS.max_test_bytes + 1))
+    assert err and "at most" in err, err
+
+
+@test
+def python_big_ints():
+    sol = TMP / "bigint.py"
+    sol.write_text("n = int(input())\nprint(len(str(n * 2)))\n")
+    r = run_cmd(executable(Solution("bigint", sol, "py")), "9" * 6000 + "\n", cpu_limit=2.0)
+    eq((r.verdict, r.stdout.strip()), ("OK", "6001"), "6000-digit integers like on the judge (no 4300-digit limit)")
+
+
+@test
 def compile_fallbacks():
     avx = _cpp("avx", '#pragma GCC target("avx2,bmi,popcnt")\n#include <bits/stdc++.h>\n'
                       "int main(){long long a,b;std::cin>>a>>b;std::cout<<a+b<<\"\\n\";}")
@@ -277,21 +426,28 @@ def submission_packaging():
     eq([i["pair"] for i in submit.collect()], ["u1-1", "u2-3"], "solid only")
     eq([i["pair"] for i in submit.collect(True, only={"u1"})], ["u1-1", "u1-2"], "filter by problem")
     eq([i["pair"] for i in submit.collect(True, pairs={"u1-2"})], ["u1-2"], "filter by pair")
-    old = SETTINGS.submit_max_bytes
-    SETTINGS.submit_max_bytes = 10_000
+    old = SETTINGS.submit_max_bytes, SETTINGS.submit_max_unzipped
     try:
-        lone = submit.collect(pairs={"u1-1"})
-        up1, _ = submit._build_uploads(lone, TMP / "up")
-        up2, _ = submit._build_uploads(lone, TMP / "up")
-        assert up1[0][0].suffix == ".zip", "a lone test over the limit must be zipped"
+        two = submit.collect()
+        up1, _ = submit._build_uploads(two, TMP / "up")
+        up2, _ = submit._build_uploads(two, TMP / "up")
+        assert len(up1) == 1 and up1[0][0].suffix == ".zip", up1
         eq(up1[0][2], up2[0][2], "deterministic zip")
+        SETTINGS.submit_max_unzipped = 20_000  # the 33 KB test alone exceeds the unpacked-size limit
+        groups, too_large = submit._groups(two, SETTINGS.submit_max_bytes, log=lambda m: None)
+        eq(([g["pair"] for grp in groups for g in grp], [t["pair"] for t in too_large]), (["u2-3"], ["u1-1"]),
+           "ZIP unpacked-size limit")
         eq(submit._key(up1[0][0].name, up1[0][2]), submit._key(up2[0][0].name, up2[0][2]), "stable idempotency key")
         assert submit._key("3-1.in", b"1\n") != submit._key("7-2.in", b"1\n"), "key must include the file name"
         import uuid as _uuid
         eq(_uuid.UUID(submit._key("3-1.in", b"1\n")).version, 4, "well-formed UUIDv4 key")
     finally:
-        SETTINGS.submit_max_bytes = old
+        SETTINGS.submit_max_bytes, SETTINGS.submit_max_unzipped = old
     assert submit.is_transient({"error": {"code": "CLIENT_ERROR", "returncode": 1}})
+    limited = {"error": {"code": "RATE_LIMITED", "message": "Между посылками команды должно пройти 30 секунд. "
+                                                             "Повторите через 21 сек."}}
+    assert submit.is_transient(limited) and not submit.about_test(limited)
+    eq(submit._retry_delay(limited, 0), 22.0, "wait as long as the server asks")
     assert not submit.is_transient({"error": {"code": "CLIENT_ERROR", "returncode": 2}})
     assert submit.is_transient({"error": {"code": "HTTP_ERROR", "http_status": 504}})
     assert not submit.is_transient({"error": {"code": "HTTP_ERROR", "http_status": 400}})

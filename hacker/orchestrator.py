@@ -12,7 +12,7 @@ from .config import SETTINGS
 from .judge import Judge
 from .llm import LLM
 from .problem import Problem
-from .strategies import (STOP, Context, build_checker, build_generator, build_validator, load_found,
+from .strategies import (STOP, Context, build_checker, build_generator, build_validator, load_found, load_slow,
                          maybe_repair_validator, revalidate_found, samples, stress, targeted)
 
 __all__ = ["load_found", "solve_problem", "run_all", "summary", "print_summary"]
@@ -61,6 +61,8 @@ def solve_problem(p: Problem, llm: LLM, run_dir: Path, out_dir: Path, force: boo
     ctx.checker_settled = True
     _guard(ctx, "revalidate", revalidate_found, ctx)
     _guard(ctx, "samples", samples, ctx)
+    for w in ctx.remaining():  # a kept slow test must still pass the current validator (and get its time alone)
+        _guard(ctx, f"slow {w.name}", ctx.slow_candidate, w)
     if ctx.remaining():
         gen = _guard(ctx, "gen-random", build_generator, ctx, "random", "gen-random", None, True)
         _guard(ctx, "stress", stress, ctx, gen, "stress", SETTINGS.stress_seconds)
@@ -76,7 +78,16 @@ def solve_problem(p: Problem, llm: LLM, run_dir: Path, out_dir: Path, force: boo
     if ctx.remaining() and not STOP.is_set():
         gen = _guard(ctx, "gen-edge", build_generator, ctx, "edge", "gen-edge", None, True)
         _guard(ctx, "stress-edge", stress, ctx, gen, "stress-edge", SETTINGS.stress_seconds)
+    with ctx._slow_lock:  # check the kept slow tests again with the validator this run ended with
+        ctx._slow.clear()
+    for w in ctx.remaining():  # a kept slow test measured under load gets its time alone on the machine
+        _guard(ctx, f"slow {w.name}", ctx.slow_candidate, w)
     left = [w.name for w in ctx.remaining()]
+    for w in ctx.remaining():
+        meta = load_slow(SETTINGS.out_dir, w.name)
+        if meta:
+            ctx.log(f"slowest test that did not break {w.name}: {meta.get('cpu')}s alone on this machine "
+                    f"(TL {meta.get('time_limit')}s, {meta.get('size')} bytes) -> submit --slowest --pairs {w.name}")
     ctx.event("problem_done", seconds=round(time.monotonic() - t0, 1), broken=sorted(ctx.found), remaining=left,
               validator_failures=judge.validator_failures, checker_inconsistent=judge.checker_inconsistent)
     ctx.log(f"done in {time.monotonic() - t0:.0f}s, remaining: {left}")
@@ -180,7 +191,18 @@ def print_summary(problems: list[Problem]) -> None:
     print(f"broken: {solid}/{len(cells)} solid" + (f", {team} hacked by the team elsewhere (H)"
                                                                        if team else "")
           + f" — tests in {SETTINGS.out_dir}")
-    print("flags: ? unvalidated/not reproducible, ~ platform-dependent (check on x86-64 Linux), "
+    print("flags: > larger than MAX_TEST_BYTES (not uploaded, search goes on), ? unvalidated/not reproducible, "
+          "~ platform-dependent (check on x86-64 Linux), "
           "! model says the output is acceptable, u answer uniqueness unknown, H counted on the server (teammate); "
           + ("flagged finds are auto-submitted too (no penalty for a failed hack)" if SETTINGS.submit_flagged
              else "only solid finds are auto-submitted (SUBMIT_FLAGGED=0)"))
+    from .strategies import load_slow
+    slow = []
+    for pid, row in table.items():
+        for pair, cell in row.items():
+            meta = load_slow(SETTINGS.out_dir, pair) if (cell == "-" or cell.endswith(">")) else None
+            if meta:
+                slow.append(f"{pair} {meta.get('cpu')}s (TL {meta.get('time_limit')}s)")
+    if slow:
+        print("slowest tests that did not break (upload: python3 -m hacker submit --slowest --pairs ...): "
+              + ", ".join(slow))

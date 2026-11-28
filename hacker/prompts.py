@@ -28,8 +28,9 @@ def _code(title: str, sol: Solution) -> str:
 
 
 def _limits(p: Problem, tle_limit: float, input_bytes: int | None = None) -> str:
-    size = (f" The whole input file must not exceed {input_bytes} bytes: count the bytes of every large input "
-            "you build (each line also costs its newline)." if input_bytes else "")
+    cap = min(b for b in (input_bytes, SETTINGS.max_test_bytes) if b)  # the server's limit and MAX_TEST_BYTES
+    size = (f" The whole input file must not exceed {cap} bytes (larger files are rejected): count the bytes of "
+            "every large input you build (each line also costs its newline).")
     return (f"Limits: time {p.time_limit:g} s CPU per test, memory {p.memory_mb} MiB. "
             f"A test counts as TLE when the solution needs more than {tle_limit:g} s.{size}\n")
 
@@ -37,7 +38,7 @@ def _limits(p: Problem, tle_limit: float, input_bytes: int | None = None) -> str
 def _int_limit_active() -> bool:
     """Python solutions run with the interpreter's default 4300-digit int<->str limit (config.py_int_max_str_digits
     empty); "0" means no limit, like the contest judge, so a missing sys.set_int_max_str_digits is no bug there."""
-    return SETTINGS.py_int_max_str_digits == ""
+    return SETTINGS.py_int_max_str_digits.strip() != "0"
 
 
 def msgs(user: str) -> list[dict]:
@@ -201,7 +202,8 @@ GEN_FOCUS = {
 }
 
 
-def generator(p: Problem, focus: str = "random") -> str:
+def generator(p: Problem, focus: str = "random", input_bytes: int | None = None) -> str:
+    cap = min(b for b in (input_bytes, SETTINGS.max_test_bytes) if b)
     return f"""{_statement(p)}
 {_code("Reference (correct) solution, for understanding the input format", p.correct)}
 ## Task
@@ -209,6 +211,8 @@ Write a Python 3 module with two functions:
 
 1. `gen(rng: random.Random, size: str) -> str` — returns ONE random VALID input as a string.
 {SIZES}
+   Every input, "large" included, must be at most {cap} bytes in total (count each newline): larger files are
+   rejected, so build "large" inputs to fit.
    Use only `rng` for randomness. {GEN_FOCUS.get(focus, focus)}
    If the statement guarantees that a solution exists (a valid tournament, a connected graph, consistent
    data), build a random valid SOLUTION first and derive the input from it, so every input is valid.
@@ -329,6 +333,10 @@ FOCUS = {
         "the wrong solution from scratch, simulate it by hand on small inputs, and find a DIFFERENT "
         "behavioural difference from the reference solution (a wrong answer, a crash or wasted work)."
     ),
+    "deep": (
+        "Turn the detailed comparison above into tests: write at least one input for every condition you listed, "
+        "most likely first, each as small as possible."
+    ),
 }
 
 
@@ -404,13 +412,14 @@ seconds. Every input must satisfy all constraints exactly. Do not repeat inputs 
 
 
 def targeted(p: Problem, wrong: Solution, focus: str, tle_limit: float, history: str, wa_ok: bool = True,
-             input_bytes: int | None = None) -> str:
+             input_bytes: int | None = None, analysis: str = "") -> str:
     hist = f"\n## Previous attempts on this wrong solution\n{history}\n" if history else ""
+    deep = f"\n## Your detailed comparison of the two solutions\n{analysis}\n" if analysis else ""
     return f"""{_statement(p)}
 {_limits(p, tle_limit, input_bytes)}
 {_reference(p, wrong)}
 {_code("WRONG solution — it fails on at least one valid test", wrong)}
-{_diff(p, wrong)}{hist}
+{_diff(p, wrong)}{hist}{deep}
 ## Task
 {_focus(focus)}
 {_py_hint() if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}
@@ -435,6 +444,50 @@ that shape (within the input size limit) rather than uniformly random ones.
 {_py_hint() if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}We will run it thousands of times and compare both solutions, so every call must be fast (well under
 0.1 s): compute expensive data once at module level, not inside `gen`. Use only `rng` for randomness.
 `import random` at the top.
+"""
+
+
+def deep_analysis(p: Problem, wrong: Solution, tle_limit: float, history: str, wa_ok: bool = True,
+                  input_bytes: int | None = None) -> str:
+    hist = f"\n## Previous attempts on this wrong solution\n{history}\n" if history else ""
+    return f"""{_statement(p)}
+{_limits(p, tle_limit, input_bytes)}
+{_reference(p, wrong)}
+{_code("WRONG solution — it fails on at least one valid test", wrong)}
+{_diff(p, wrong)}{hist}
+## Task
+Many tests did not break the WRONG solution yet, so the bug is subtle. Do NOT write code now.
+Compare the WRONG solution with the reference solution and with the statement, statement by statement.
+For every place where their behaviour can differ, write: (1) the exact input condition that triggers it,
+(2) what the wrong solution does differently there (wrong answer, crash, slowness), (3) a concrete small input
+that satisfies the condition. Consider integer overflow and types, off-by-one and loop bounds, special values
+(0, 1, maximum, negative, equal elements, duplicates), empty or single-element cases, ordering and ties,
+precision, uninitialised or stale state between test cases, recursion depth, worst-case running time.
+{_py_hint() if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}List at least 5 candidates, most likely first. Skip the ideas the previous attempts already refuted.
+"""
+
+
+def targeted_exhaustive(p: Problem, wrong: Solution, tle_limit: float, history: str, wa_ok: bool = True,
+                        input_bytes: int | None = None) -> str:
+    hist = f"\n## Previous attempts on this wrong solution\n{history}\n" if history else ""
+    return f"""{_statement(p)}
+{_limits(p, tle_limit, input_bytes)}
+{_reference(p, wrong)}
+{_code("WRONG solution — it fails on at least one valid test", wrong)}
+{_diff(p, wrong)}{hist}
+## Task
+Hand-made and random tests did not break the wrong solution yet. Search systematically instead.
+Write a Python 3 module with two functions:
+
+1. `enumerate_small() -> list[str]` — EXHAUSTIVELY lists up to 20000 VALID inputs: ALL inputs of the smallest
+   sizes, with values from small ranges that still contain every special case (e.g. all arrays of length <= k
+   over a few distinct values, all small graphs or strings). Choose the dimensions so that the region where the
+   wrong solution may differ from the reference is covered completely. Return them in increasing size.
+2. `gen(rng: random.Random, size: str) -> str` — random VALID inputs of the same kind (a fallback).
+{SIZES}
+{_py_hint() if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}Every input must satisfy all constraints of the statement. Use only `rng` for randomness. `import random` at the top.
+Reply with exactly ONE ```python block that defines both functions, and write nothing after it: build the inputs
+with loops (itertools.product etc.), never list them literally.
 """
 
 

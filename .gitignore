@@ -21,3 +21,6 @@ __pycache__/
 .claude/
 claude/
 .DS_Store
+
+# system archives
+dist/

@@ -28,6 +28,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .config import SETTINGS
+from .judge import max_input_bytes
 from .strategies import Found
 
 _LOCK = threading.Lock()
@@ -76,7 +77,7 @@ def is_transient(data: dict) -> bool:
     """The upload may not have been processed; retrying with the same key is safe."""
     err = _error(data)
     code, status = err.get("code"), err.get("http_status")
-    if code in ("CONNECTION_ERROR", "CLIENT_TIMEOUT"):
+    if code in ("CONNECTION_ERROR", "CLIENT_TIMEOUT", "RATE_LIMITED"):
         return True
     if code == "CLIENT_ERROR" and err.get("returncode") == 1:
         return True
@@ -109,6 +110,18 @@ def _backoff(count: int) -> float:
     return min(3600.0, 60.0 * 2 ** count)
 
 
+LAST_PROGRESS: dict = {}  # the last valid answer of `client.py progress` (pending submissions)
+
+
+def pending_ids(data: dict) -> set[str]:
+    out = set()
+    for x in data.get("pending_submissions") or []:
+        sid = x if isinstance(x, str) else find_submission_id(x)
+        if sid:
+            out.add(sid)
+    return out
+
+
 def refresh_official(log=print) -> set[str] | None:
     """Pairs the official `progress` reports as HACKED (anyone in the team). Updates strategies.OFFICIAL_HACKED.
     None when progress is unavailable (no token, no network, unknown format): then nothing is skipped."""
@@ -117,7 +130,11 @@ def refresh_official(log=print) -> set[str] | None:
     results = data.get("results") if ok and isinstance(data, dict) else None
     if not isinstance(results, dict):
         return None
-    hacked = {str(pair) for pair, value in results.items() if value == "HACKED"}
+    LAST_PROGRESS.clear()
+    LAST_PROGRESS.update(data)
+    from .strategies import IGNORE_OFFICIAL
+    hacked = {str(pair) for pair, value in results.items() if value == "HACKED"} - IGNORE_OFFICIAL
+    OFFICIAL_HACKED.difference_update(IGNORE_OFFICIAL)
     new = hacked - OFFICIAL_HACKED
     OFFICIAL_HACKED.update(hacked)
     if new:
@@ -162,11 +179,7 @@ def _detect_failed(data: dict, results: dict, log=print) -> None:
     """Our submitted test for a pair was checked, but the pair is not HACKED: the official judge did not accept
     it (invalid input or verdict not reproduced). Archive the test and open the pair again."""
     from .strategies import OFFICIAL_REJECTED, archive_pair
-    pending = set()
-    for x in data.get("pending_submissions") or []:
-        sid = x if isinstance(x, str) else find_submission_id(x)
-        if sid:
-            pending.add(sid)
+    pending = pending_ids(data)
     with _exclusive():
         state = load_state()
         changed = False
@@ -226,7 +239,7 @@ def _state_path() -> Path:
 
 
 def _empty_state() -> dict:
-    return {"pairs": {}, "submissions": [], "failures": {}, "too_large": {}, "status": {}}
+    return {"pairs": {}, "submissions": [], "failures": {}, "too_large": {}, "status": {}, "slow": {}}
 
 
 def load_state() -> dict:
@@ -287,6 +300,8 @@ def collect(include_unconfirmed: bool = False, only: set[str] | None = None,
         if not test.exists() or (not f.solid and not include_unconfirmed):
             continue
         raw = test.read_bytes()
+        if len(raw) > max_input_bytes(f.wrong):
+            continue  # UPLOAD_TOO_LARGE on the server: the pipeline looks for a smaller test instead
         sha = hashlib.sha1(raw).hexdigest()
         if f.sha and sha != f.sha:
             continue  # being rewritten right now; the next tick picks it up
@@ -317,25 +332,30 @@ def _groups(items: list[dict], limit: int, log=print) -> tuple[list[list[dict]],
     """Pack items into ZIP groups under `limit` bytes; also return the items too large even compressed."""
     groups: list[list[dict]] = [[]]
     sizes = [0]
+    unzipped = [0]  # the testing system also limits the unpacked size of a ZIP
+    raw_limit = SETTINGS.submit_max_unzipped
     too_large = []
     for it in sorted(items, key=lambda x: x["pair"]):
         est = len(zlib.compress(it["raw"], 6)) + 200
-        if est > limit:
-            log(f"[submit] {it['pair']}: test too large even compressed ({est} bytes), skipped")
+        if est > limit or len(it["raw"]) > raw_limit:
+            log(f"[submit] {it['pair']}: test too large ({len(it['raw'])} bytes, {est} compressed), skipped")
             too_large.append(it)
             continue
-        if sizes[-1] + est > limit and groups[-1]:
+        if (sizes[-1] + est > limit or unzipped[-1] + len(it["raw"]) > raw_limit) and groups[-1]:
             groups.append([])
             sizes.append(0)
+            unzipped.append(0)
         groups[-1].append(it)
         sizes[-1] += est
+        unzipped[-1] += len(it["raw"])
     return [g for g in groups if g], too_large
 
 
-def _build_uploads(items: list[dict], dest: Path, log=print) -> tuple[list[tuple[Path, list[dict], bytes]], list[dict]]:
+def _build_uploads(items: list[dict], dest: Path, log=print,
+                   force_zip: bool = False) -> tuple[list[tuple[Path, list[dict], bytes]], list[dict]]:
     """One plain .in file for a single small test, otherwise deterministic ZIP(s) under the upload limit."""
     dest.mkdir(parents=True, exist_ok=True)
-    if len(items) == 1 and items[0]["size"] <= SETTINGS.submit_max_bytes:
+    if len(items) == 1 and items[0]["size"] <= SETTINGS.max_test_bytes and not force_zip:
         path = dest / f"{items[0]['pair']}.in"
         path.write_bytes(items[0]["raw"])
         return [(path, items, items[0]["raw"])], []
@@ -354,21 +374,30 @@ def _build_uploads(items: list[dict], dest: Path, log=print) -> tuple[list[tuple
     return uploads, too_large
 
 
+def _retry_delay(data: dict, attempt: int) -> float:
+    """The team may upload once per 30 s ("Повторите через N сек."): wait exactly that long; else back off."""
+    err = _error(data)
+    if err.get("code") == "RATE_LIMITED":
+        waits = re.findall(r"(\d+)\s*(?:сек|sec|s\b)", str(err.get("message", "")))  # the last one: "через N сек"
+        return min(60.0, float(waits[-1]) + 1.0) if waits else 10.0
+    return 5.0 * (attempt + 1)
+
+
 def _submit_file(path: Path, key: str) -> tuple[bool, dict]:
     ok, data = False, {}
-    attempts = 4
+    attempts = 5
     for attempt in range(attempts):
         ok, data = client("submit", path, "--key", key, timeout=300)
         if ok or not is_transient(data):
             break
         if attempt < attempts - 1:
-            time.sleep(5 * (attempt + 1))
+            time.sleep(_retry_delay(data, attempt))
     return ok, data
 
 
 def submit_new(include_unconfirmed: bool = False, dry_run: bool = False, force: bool = False, log=print,
                only: set[str] | None = None, pairs: set[str] | None = None,
-               retry_failed: bool = False) -> list[dict]:
+               retry_failed: bool = False, force_zip: bool = False) -> list[dict]:
     """Submit every found test whose content was not submitted yet. Returns submission records.
     A test the server rejected is retried with exponential backoff (never dropped for good); retry_failed
     (the manual `submit` command) retries it right away."""
@@ -392,9 +421,9 @@ def submit_new(include_unconfirmed: bool = False, dry_run: bool = False, force: 
         if not pending and not isolated:
             return []
         dest = SETTINGS.out_dir / "_uploads"
-        uploads, too_large = _build_uploads(pending, dest, log) if pending else ([], [])
+        uploads, too_large = _build_uploads(pending, dest, log, force_zip) if pending else ([], [])
         for it in isolated:
-            up, big = _build_uploads([it], dest, log)
+            up, big = _build_uploads([it], dest, log, force_zip)
             uploads += up
             too_large += big
         for it in too_large:
@@ -430,6 +459,89 @@ def submit_new(include_unconfirmed: bool = False, dry_run: bool = False, force: 
         if too_large and not dry_run:
             _save_state(state)
         return records
+
+
+def submit_slowest(pairs: set[str] | None = None, only: set[str] | None = None, dry_run: bool = False,
+                   force: bool = False, log=print, again_after: float | None = None, max_uploads: int = 15,
+                   quiet: bool = False, wait_judged: bool = True) -> list[dict]:
+    """Upload the slowest valid test that did not break each selected pair (out/<pid>/slow/<pair>.in): a
+    speculative TLE attempt for when the judge is slower than this machine or tightens its time limit. A failed
+    hack costs nothing. The same test is uploaded once; --force uploads it again under a new key.
+    again_after (watch mode): upload the same test again, under a new key, once the previous upload is judged and
+    at least again_after seconds old (wait_judged=False: even while it is judged), at most max_uploads times
+    (0 = no limit); never for a pair counted as HACKED."""
+    from .strategies import OFFICIAL_HACKED, load_slow, slow_path
+    records: list[dict] = []
+    pending = pending_ids(LAST_PROGRESS)
+    say = (lambda m: None) if quiet else log
+    with _exclusive():
+        state = load_state()
+        for path in sorted(SETTINGS.out_dir.glob("*/slow/*.in")):
+            pair = path.stem
+            if path != slow_path(SETTINGS.out_dir, pair):
+                continue  # e.g. a test set aside by an older version as invalid
+            if (pairs and pair not in pairs) or (only and pair.rsplit("-", 1)[0] not in only):
+                continue
+            if pair in OFFICIAL_HACKED and not force:
+                say(f"[slowest] {pair}: already hacked, skipped")
+                continue
+            raw = path.read_bytes()
+            if len(raw) > max_input_bytes(pair):
+                say(f"[slowest] {pair}: {len(raw)} bytes is more than the testing system accepts, skipped")
+                continue
+            meta = load_slow(SETTINGS.out_dir, pair) or {}
+            info = (f"cpu {meta.get('cpu', '?')}s on this machine, TL {meta.get('time_limit', '?')}s, "
+                    f"{len(raw)} bytes")
+            sha = hashlib.sha1(raw).hexdigest()
+            done = state["slow"].get(pair) or {}
+            same = done.get("sha") == sha
+            if same and not force:
+                if again_after is None:
+                    if done.get("ok"):
+                        say(f"[slowest] {pair}: this test was uploaded at {done.get('time')} "
+                            "(--force uploads it again)")
+                        continue
+                else:
+                    if wait_judged and done.get("ok") and done.get("submission") in pending:
+                        continue  # still being judged: another copy adds nothing
+                    slack = min(2.0, 0.2 * again_after)  # a watch loop with the same period must not skip a beat
+                    if time.time() - float(done.get("ts", 0)) < again_after - slack:
+                        continue
+                    if max_uploads > 0 and int(done.get("count", 1)) >= max_uploads:
+                        if not done.get("capped"):
+                            log(f"[slowest] {pair}: uploaded {done.get('count')} times without a hack, stopped "
+                                "(--max-uploads)")
+                            done["capped"] = True
+                            _save_state(state)
+                        continue
+            if dry_run:
+                log(f"[slowest] dry-run: would upload {path} ({info})")
+                continue
+            fresh = force or (same and bool(done.get("ok")))  # a new submission, not a retry of the last one
+            if fresh:
+                key = str(uuid.uuid4())
+            elif same and done.get("key"):
+                key = str(done["key"])  # retry exactly the upload that failed
+            else:
+                key = _key(f"slowest:{path.name}", raw)  # never collides with the same test sent as a find
+            frozen = SETTINGS.out_dir / "_uploads" / "slow" / path.name  # a running `run` may replace the file
+            frozen.parent.mkdir(parents=True, exist_ok=True)
+            frozen.write_bytes(raw)
+            ok, resp = _submit_file(frozen, key)
+            sid = find_submission_id(resp)
+            rec = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "file": path.name, "pairs": [pair], "ok": ok,
+                   "id": sid, "response": resp, "kind": "slowest"}
+            state["submissions"].append(rec)
+            state["slow"][pair] = {"sha": sha, "ok": ok, "submission": sid, "time": rec["time"], "ts": time.time(),
+                                   "key": key,
+                                   "count": int(done.get("count", 1)) + 1 if same else 1}
+            _save_state(state)
+            records.append(rec)
+            log(f"[slowest] {pair} ({info}): {'OK' if ok else 'FAILED'} id={sid} "
+                f"{'' if ok else json.dumps(resp, ensure_ascii=False)[:300]}")
+    if not records and not dry_run:
+        say("[slowest] nothing uploaded")
+    return records
 
 
 def sync_status(log=print) -> dict:

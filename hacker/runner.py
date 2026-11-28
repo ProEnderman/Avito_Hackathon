@@ -388,6 +388,7 @@ def _lock_for(path: Path) -> threading.Lock:
 def executable(sol: Solution) -> list[str]:
     """Command line that runs the solution (compiling C++ once, cached by source and flags)."""
     if sol.lang == "py":
+        # The 4300-digit int <-> str limit is set by the environment (PY_INT_MAX_STR_DIGITS, see _solution_env).
         return [SETTINGS.python, str(sol.path)]
     if sol.lang != "cpp":
         raise ValueError(f"unsupported language: {sol.lang}")

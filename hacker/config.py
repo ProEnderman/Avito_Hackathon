@@ -97,6 +97,9 @@ class Settings:
     llm_temperature: float = field(default_factory=lambda: _num("LLM_TEMPERATURE", "0.4"))
     # The API reserves quota for prompt + max_tokens while a request runs: keep it modest.
     llm_max_tokens: int = field(default_factory=lambda: _int("LLM_MAX_TOKENS", "3000"))
+    # Answers that are long by nature (targeted tests, exhaustive enumerators, biased generators): with 3000-4000
+    # tokens many of them were cut off and had to be written again.
+    llm_long_max_tokens: int = field(default_factory=lambda: _int("LLM_LONG_MAX_TOKENS", "8192"))
     # Long timeout on purpose: an aborted request leaves its quota reservation charged.
     llm_timeout: float = field(default_factory=lambda: _num("LLM_TIMEOUT", "600"))
     llm_concurrency: int = field(default_factory=lambda: _int("LLM_CONCURRENCY", "4"))
@@ -109,7 +112,7 @@ class Settings:
     llm_retry_429: float = field(default_factory=lambda: _num("LLM_RETRY_429", "5"))
     # Team limits of the contest API (shown on the team page): tokens per hour and per stage, input and output.
     # The client paces itself to stay below LLM_LIMIT_MARGIN of the hourly limits and stops at the stage limits.
-    llm_input_per_hour: int = field(default_factory=lambda: _int("LLM_INPUT_PER_HOUR", "100000"))
+    llm_input_per_hour: int = field(default_factory=lambda: _int("LLM_INPUT_PER_HOUR", "500000"))
     llm_output_per_hour: int = field(default_factory=lambda: _int("LLM_OUTPUT_PER_HOUR", "500000"))
     llm_input_per_stage: int = field(default_factory=lambda: _int("LLM_INPUT_PER_STAGE", "2000000"))
     llm_output_per_stage: int = field(default_factory=lambda: _int("LLM_OUTPUT_PER_STAGE", "1000000"))
@@ -123,6 +126,10 @@ class Settings:
     submit_flagged: bool = field(default_factory=lambda: _env("SUBMIT_FLAGGED", "1").strip().lower()
                                  in ("1", "true", "yes", "on"))
     submit_max_bytes: int = field(default_factory=lambda: _int("SUBMIT_MAX_BYTES", str(14 * 1024 * 1024)))
+    # Upload limits announced by the organizers: 10 MB for one test file, 15 MB for a ZIP, 20 MB for a ZIP after
+    # unpacking. Tests above MAX_TEST_BYTES are treated as invalid, so the model is told to make them smaller.
+    max_test_bytes: int = field(default_factory=lambda: _int("MAX_TEST_BYTES", "10000000"))
+    submit_max_unzipped: int = field(default_factory=lambda: _int("SUBMIT_MAX_UNZIPPED", "19000000"))
 
     # --- toolchain ---
     cxx: str = field(default_factory=lambda: _env("CXX", _find_cxx()))
@@ -147,6 +154,8 @@ class Settings:
     problem_workers: int = field(default_factory=lambda: _int("PROBLEM_WORKERS", "4"))
     stress_seconds: float = field(default_factory=lambda: _num("STRESS_SECONDS", "60"))
     analysis_rounds: int = field(default_factory=lambda: _int("ANALYSIS_ROUNDS", "5"))
+    # Comma-separated round kinds for this run (e.g. "exhaustive,deep"); empty = the default cycle.
+    focus_order: str = field(default_factory=lambda: _env("FOCUS_ORDER", ""))
     repair_attempts: int = field(default_factory=lambda: _int("REPAIR_ATTEMPTS", "3"))
 
     # --- paths ---

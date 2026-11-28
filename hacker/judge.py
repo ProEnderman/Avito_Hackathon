@@ -25,6 +25,22 @@ OFFICIAL_INPUT_BYTES: dict[str, int] = {}
 INPUT_TOO_LARGE = "INPUT_TOO_LARGE:"
 
 
+def max_input_bytes(pair: str | None = None) -> int:
+    """The largest test the testing system accepts: MAX_TEST_BYTES, or the server's limit for the pair if smaller."""
+    official = OFFICIAL_INPUT_BYTES.get(pair) if pair else None
+    return min(SETTINGS.max_test_bytes, official) if official else SETTINGS.max_test_bytes
+
+
+def size_error(test: str, limit: int | None = None) -> str | None:
+    """An input above the limit cannot even be uploaded (UPLOAD_TOO_LARGE): invalid whatever the validator says."""
+    cap = SETTINGS.max_test_bytes if limit is None else min(limit, SETTINGS.max_test_bytes)
+    n = len(test.encode())
+    if n > cap:
+        return (f"{INPUT_TOO_LARGE} the input is {n} bytes, but the testing system accepts at most {cap} bytes "
+                f"per test: make it smaller (fewer or shorter numbers)")
+    return None
+
+
 def validator_failed(err: str | None) -> bool:
     return bool(err) and err.startswith(VALIDATOR_FAILED)  # type: ignore[union-attr]
 
@@ -303,18 +319,20 @@ class Judge:
         known = [OFFICIAL_INPUT_BYTES[w.name] for w in self.p.wrongs if w.name in OFFICIAL_INPUT_BYTES]
         return min(known) if known else None
 
+    def max_input(self) -> int:
+        """The largest input this problem's tests may have: MAX_TEST_BYTES or the server's limit if smaller."""
+        official = self.input_limit()
+        return min(SETTINGS.max_test_bytes, official) if official else SETTINGS.max_test_bytes
+
     def validate(self, tests: list[str]) -> list[str | None]:
         """Per test: None = valid, an error message = invalid, VALIDATOR_FAILED... = unverifiable.
-        An input larger than the server accepts is invalid even if the model's validator accepts it."""
-        limit = self.input_limit()
-        sizes = [len(t.encode()) for t in tests]
-        if limit is None or all(n <= limit for n in sizes):
+        An input larger than the testing system accepts is invalid even if the model's validator accepts it."""
+        limit = self.max_input()
+        too_big = [size_error(t, limit) for t in tests]
+        if not any(too_big):
             return self._validate_model(tests)
-        fit = [t for t, n in zip(tests, sizes) if n <= limit]
-        verdicts = iter(self._validate_model(fit))
-        return [next(verdicts) if n <= limit else
-                f"{INPUT_TOO_LARGE} the input is {n} bytes, the server accepts at most {limit} bytes"
-                for n in sizes]
+        verdicts = iter(self._validate_model([t for t, e in zip(tests, too_big) if not e]))
+        return [e if e else next(verdicts) for e in too_big]
 
     def _validate_model(self, tests: list[str]) -> list[str | None]:
         if not tests:

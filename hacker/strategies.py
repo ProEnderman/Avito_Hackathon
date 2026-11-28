@@ -19,8 +19,9 @@ from typing import Callable
 
 from . import prompts
 from .config import SETTINGS
-from .judge import INPUT_TOO_LARGE, Judge, Outcome, tokens_equal, validator_failed
-from .runner import RunResult
+from .judge import (INPUT_TOO_LARGE, TIMING_LOCK, Judge, Outcome, max_input_bytes, tokens_equal,
+                    validator_failed)
+from .runner import RunResult, run_cmd
 from .llm import LLM, LLMError, extract_json, extract_python, json_bool
 from .problem import Problem, Solution
 from .scripts import ScriptError, call, write_module
@@ -28,6 +29,9 @@ from .scripts import ScriptError, call, write_module
 STOP = threading.Event()  # set on Ctrl+C: every loop stops at its next check
 # Pairs the official `progress` reports as HACKED (by this system or by a teammate): nothing left to do there.
 OFFICIAL_HACKED: set[str] = set()
+# `--not-hacked`: pairs the team keeps attacking although the server reports them HACKED (e.g. a hack that may
+# be annulled); they are attacked and their finds are uploaded like any open pair.
+IGNORE_OFFICIAL: set[str] = set()
 # Our submitted tests the official judge did NOT accept (pair -> sha1 of the test): such a pair is open again.
 OFFICIAL_REJECTED: dict[str, set[str]] = {}
 
@@ -97,8 +101,10 @@ class Found:
         return other is None or self.rank() > other.rank()
 
     def flag(self) -> str:
-        """Short marker for tables: '' solid, '?' not reproducible/unvalidated, '~' platform, '!' disputed,
-        'u' uniqueness unknown."""
+        """Short marker for tables: '' solid, '>' too large to upload, '?' not reproducible/unvalidated,
+        '~' platform, '!' disputed, 'u' uniqueness unknown."""
+        if self.size > max_input_bytes(self.wrong):
+            return ">"  # never uploaded; the pipeline keeps looking for a smaller test
         if self.solid:
             return ""
         if not self.reproducible or not self.validated:
@@ -116,6 +122,40 @@ def load_found(out_dir: Path, pid: str) -> dict[str, Found]:
         except (OSError, TypeError, ValueError):
             pass
     return found
+
+
+# A valid test that did not break a wrong solution is kept as a speculative TLE candidate (`submit --slowest`) when
+# the wrong solution needs at least SLOW_MIN_SHARE of the time limit on it and the reference at most SLOW_REF_SHARE.
+SLOW_MIN_SHARE = 0.5
+SLOW_REF_SHARE = 0.5
+# Times measured during parallel stress are inflated (other runs, efficiency cores): a candidate that looks slower
+# is re-measured alone on the machine (min of SLOW_ALONE_RUNS) and only that time is compared and stored.
+SLOW_ALONE_RUNS = 2
+SLOW_MAX_MEASURES = 12  # per wrong solution and run
+
+
+def _why(err: str) -> str:
+    """A short category of a rejection for the console (no test contents)."""
+    for key, label in (("cut off", "answer cut off"), ("testing system accepts at most", "test too large"),
+                       ("timed out", "too slow"), ("time limit", "too slow"), ("Traceback", "python error"),
+                       ("Error", "python error"), ("invalid input", "invalid inputs"), ("already tried", "old tests"),
+                       ("no ```python", "no code block"), ("returned no", "no tests")):
+        if key in err:
+            return label
+    return "failed the checks"
+
+
+def slow_path(out_dir: Path, pair: str) -> Path:
+    """out/<pid>/slow/<pair>.in: the slowest valid test that did not break the pair, named for upload."""
+    return out_dir / pair.rsplit("-", 1)[0] / "slow" / f"{pair}.in"
+
+
+def load_slow(out_dir: Path, pair: str) -> dict | None:
+    try:
+        data = json.loads(slow_path(out_dir, pair).with_suffix(".json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def load_rejected(out_dir: Path, pid: str) -> dict[str, set[str]]:
@@ -191,6 +231,9 @@ class Context:
         self.disputes = 0                   # acceptable=true verdicts of the model in this run
         self.wa_doubt = ""                  # why WA verdicts are not certain (set with judge.wa_certain=False)
         self.rejected = load_rejected(out, problem.id)  # tests the official judge did not accept: never again
+        self._slow: dict[str, list[float]] = {}  # per wrong: [CPU as first seen, CPU alone] of the kept test
+        self._slow_measures: dict[str, int] = {}
+        self._slow_lock = threading.Lock()
         self._lock = threading.Lock()
         self._repair_lock = threading.Lock()
         self._events = work / "events.jsonl"
@@ -212,14 +255,17 @@ class Context:
         print(f"[{time.strftime('%H:%M:%S')}] [{self.p.id}] {msg}", flush=True)
 
     def _done(self, name: str) -> bool:  # caller holds self._lock
-        if name in OFFICIAL_HACKED and not self.redo:
+        redo = self.redo or name in IGNORE_OFFICIAL  # --not-hacked: look for a new test in this run
+        if name in OFFICIAL_HACKED and not redo:
             return True
         f = self.found.get(name)
         if f is not None and f.sha in OFFICIAL_REJECTED.get(name, ()):
             return False  # the official judge did not accept this record's test: search on
+        if f is not None and f.size > max_input_bytes(name):
+            return False  # cannot be uploaded (UPLOAD_TOO_LARGE): look for a smaller test
         if f is None or not f.reproducible:
             return False
-        if self.redo and f.found_at < self.started and name not in self.refound:
+        if redo and f.found_at < self.started and name not in self.refound:
             return False
         if f.solid or f.platform_risk:
             return True
@@ -257,10 +303,14 @@ class Context:
         if self.is_rejected(wrong, test):
             self.event("rejected_test_refound", wrong=wrong.name, strategy=strategy)
             return False
+        if cand.size > max_input_bytes(wrong.name):  # e.g. a sample, which skips validation
+            self.event("test_too_large", wrong=wrong.name, size=cand.size)
+            return False
         with self._lock:
             prev = self.found.get(wrong.name)
-            if prev is not None and prev.sha in OFFICIAL_REJECTED.get(wrong.name, ()):
-                prev = None  # an officially rejected record must not block a new candidate
+            if prev is not None and (prev.sha in OFFICIAL_REJECTED.get(wrong.name, ())
+                                     or prev.size > max_input_bytes(wrong.name)):
+                prev = None  # a rejected or too large record must not block a new candidate
             # --force: re-broken as reliably as the stored record (size does not matter here)
             if cand.reproducible and (prev is None or cand.rank()[:3] >= prev.rank()[:3]):
                 self.refound.add(wrong.name)
@@ -287,7 +337,99 @@ class Context:
             if outcome.confirmed > 0:
                 self.adjudicate(wrong, test, outcome)
                 self.record(wrong, test, outcome, strategy, trusted=trusted)
+        self.note_slow(wrong, test, outcome, strategy)
         return outcome
+
+    def note_slow(self, wrong: Solution, test: str, o: Outcome, strategy: str) -> None:
+        """Keep the slowest valid test that did not break `wrong` (out/<pid>/slow/<pair>.in): a speculative TLE
+        attempt for `submit --slowest` when the judge may be slower than this machine or its limit is tightened.
+        Candidates are compared by the CPU time measured alone on the machine."""
+        passed = o.status == "PASSED" or (o.verdict == "TLE" and o.confirmed == 0)  # unconfirmed TLE: slow too
+        if not passed or o.cpu < SLOW_MIN_SHARE * self.p.time_limit or self.judge.validator is None:
+            return
+        size = len(test.encode())
+        if size > max_input_bytes(wrong.name):
+            return
+        ref = self.judge.expected(test)  # cached: it ran before the wrong solution
+        if not ref.ok or ref.cpu > SLOW_REF_SHARE * self.p.time_limit:
+            return
+        with self._slow_lock:
+            seen, alone = self._slow_state(wrong)
+            if o.cpu <= seen or self._slow_measures.get(wrong.name, 0) >= SLOW_MAX_MEASURES:
+                return
+            self._slow_measures[wrong.name] = self._slow_measures.get(wrong.name, 0) + 1
+            cpu = self._alone_cpu(wrong, test)
+            if o.status == "PASSED":  # similar-looking tests need not be measured again (a TLE time is no gate)
+                self._slow[wrong.name][0] = o.cpu
+            if cpu <= alone or cpu < SLOW_MIN_SHARE * self.p.time_limit:
+                return
+            self._slow[wrong.name][1] = cpu
+            path = slow_path(self.out, wrong.name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.name}.tmp")
+            tmp.write_bytes(test.encode())
+            os.replace(tmp, path)
+            meta = {"pair": wrong.name, "cpu": round(cpu, 3), "cpu_alone": round(cpu, 3),
+                    "cpu_loaded": round(o.cpu if o.status == "PASSED" else cpu, 3), "ref_cpu": round(ref.cpu, 3),
+                    "size": size,
+                    "time_limit": self.p.time_limit, "strategy": strategy, "sha": sha1(test),
+                    "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+            path.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+        self.event("slow_test", wrong=wrong.name, cpu=round(cpu, 3), cpu_loaded=round(o.cpu, 3), size=size,
+                   strategy=strategy)
+
+    def slow_candidate(self, wrong: Solution) -> None:
+        """Check a kept slow test against the current validator, measure it alone if it was only measured under
+        load, and judge it for real once it is slower than the TLE threshold (the jury may lower it)."""
+        with self._slow_lock:
+            _, alone = self._slow_state(wrong)
+        path = slow_path(self.out, wrong.name)
+        if alone > self.judge.tle_limit(wrong.name) and path.exists() and not self.done(wrong.name):
+            self.try_break(wrong, path.read_bytes().decode(), "slow-retest", already_valid=True)
+
+    def _slow_state(self, wrong: Solution) -> list[float]:
+        """[CPU as first seen, CPU alone] of the kept candidate; a stored one without an alone measurement is
+        measured once now (caller holds self._slow_lock)."""
+        if wrong.name not in self._slow:
+            seen = alone = 0.0
+            meta, path = load_slow(self.out, wrong.name), slow_path(self.out, wrong.name)
+            if meta and path.exists():
+                err = self.judge.validate([path.read_bytes().decode()])[0]
+                if err and not validator_failed(err):  # the current validator rejects it: start over
+                    stamp = time.strftime("%Y%m%d-%H%M%S")
+                    meta_path = path.with_suffix(".json")
+                    path.rename(path.with_name(f"{path.name}.invalid-{stamp}"))
+                    if meta_path.exists():
+                        meta_path.rename(meta_path.with_name(f"{meta_path.name}.invalid-{stamp}"))
+                    self.event("slow_test_invalid", wrong=wrong.name, error=str(err)[:300])
+                    self.log(f"the kept slowest test of {wrong.name} is INVALID for the current validator "
+                             f"({str(err)[:160]}); looking for a new one")
+                    meta = None
+                elif meta:
+                    self.log(f"kept slowest test of {wrong.name}: {meta.get('cpu')}s, valid for the current validator")
+            if meta and path.exists():
+                seen = float(meta.get("cpu_loaded", meta.get("cpu", 0.0)))
+                if "cpu_alone" in meta:
+                    alone = float(meta["cpu_alone"])
+                else:
+                    alone = self._alone_cpu(wrong, path.read_bytes().decode())
+                    meta.update(cpu=round(alone, 3), cpu_alone=round(alone, 3), cpu_loaded=round(seen, 3))
+                    path.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=1),
+                                                         encoding="utf-8")
+                    self.event("slow_test_remeasured", wrong=wrong.name, cpu=round(alone, 3),
+                               cpu_loaded=round(seen, 3))
+            self._slow[wrong.name] = [seen, alone]
+        return self._slow[wrong.name]
+
+    def _alone_cpu(self, wrong: Solution, test: str) -> float:
+        """CPU time of the wrong solution on `test` with nothing else running in this process (min of runs)."""
+        best = float("inf")
+        for _ in range(SLOW_ALONE_RUNS):
+            with TIMING_LOCK.exclusive():
+                res = run_cmd(self.judge.wrong_cmds[wrong.name], test, cpu_limit=self.judge.tle_limit(wrong.name),
+                              memory_mb=self.p.memory_mb)
+            best = min(best, res.cpu)
+        return best
 
     def adjudicate(self, wrong: Solution, test: str, o: Outcome) -> None:
         """Multi-answer problems: before a WA becomes solid, ask the model whether the output is acceptable
@@ -418,9 +560,11 @@ class Context:
                     feedback = (f"\n\n## Your previous answer was rejected (it is not shown again)\n{ask}\n"
                                 "Write the complete corrected code again.\n")
             self.event("asset_retry", kind=kind, attempt=attempt, error=err[:1500])
+            self.log(f"{kind}: attempt {attempt + 1} rejected ({_why(err)}), asking the model again")
         if fallback is not None:
             return keep_fallback()
         self.event("asset_failed", kind=kind)
+        self.log(f"{kind}: no usable code after {SETTINGS.repair_attempts + 1} attempts")
         return None
 
     # ------------------------------------------------------------- validator health
@@ -605,9 +749,11 @@ def dispute_validator(ctx: Context, wrong: Solution, rejected: list[tuple[str, s
     if ctx.judge.validator is None or STOP.is_set():
         return []
     cases = []
-    for test, err in rejected[:8]:
-        if len(cases) >= 3 or ctx.is_rejected(wrong, test) or err.startswith(INPUT_TOO_LARGE):
-            continue  # an input the server cannot even accept is not the validator's mistake
+    # An input the server cannot even accept is not the validator's mistake; filter before bounding the runs.
+    cands = [(t, e) for t, e in rejected if not e.startswith(INPUT_TOO_LARGE) and not ctx.is_rejected(wrong, t)]
+    for test, err in cands[:8]:
+        if len(cases) >= 3:
+            break
         if ctx.judge.evaluate(wrong, test, already_valid=True).broken:
             cases.append((test, err))
     if not cases:
@@ -767,9 +913,20 @@ def build_checker(ctx: Context) -> None:
             ctx.log("WARNING: multi-answer problem without checker — only RE/TLE/MLE/OLE verdicts will count")
 
 
+def long_tokens() -> int:
+    """max_tokens for answers that are long by nature (tests, enumerators, biased generators): targeted answers
+    carry an analysis plus code, at 4000 tokens they were often cut off before the code, and the retry re-sends
+    the whole prompt (input tokens are the scarce hourly resource, output tokens are plentiful)."""
+    return max(SETTINGS.llm_max_tokens, SETTINGS.llm_long_max_tokens)
+
+
 def build_generator(ctx: Context, focus: str, kind: str, prompt: str | None = None,
-                    cache: bool = False) -> Path | None:
+                    cache: bool = False, max_tokens: int | None = None, need_enum: bool = False) -> Path | None:
     def check(path: Path) -> str | None:
+        if need_enum:  # an exhaustive round is pointless without its enumeration
+            listed = [it.value for it in call(path, "enum", {"limit": 20000}, budget=60) if isinstance(it.value, str)]
+            if not listed:
+                return "enumerate_small() is missing or returned no inputs: define it (and keep gen) in one module"
         jobs = [[s, size] for size in ("tiny", "small", "medium") for s in range(6)]
         items = call(path, "gen", {"jobs": jobs}, budget=120)
         items += call(path, "gen", {"jobs": [[101, "large"], [102, "large"]]}, budget=120)
@@ -789,8 +946,9 @@ def build_generator(ctx: Context, focus: str, kind: str, prompt: str | None = No
             return None
         return "\n---\n".join(errors[:5]) or "no valid inputs produced"
 
-    return ctx.ask_code(kind, prompt or prompts.generator(ctx.p, focus), "gen", check,
-                        lambda e: prompts.generator_fix([e]), temperature=0.5, cache=cache)
+    return ctx.ask_code(kind, prompt or prompts.generator(ctx.p, focus, ctx.judge.max_input()), "gen", check,
+                        lambda e: prompts.generator_fix([e]), temperature=0.5, cache=cache,
+                        max_tokens=max_tokens)
 
 
 # ============================================================================ stress
@@ -799,12 +957,12 @@ SIZE_SCHEDULE = ["tiny", "tiny", "small", "tiny", "small", "small", "medium", "s
 BATCH = {"tiny": 48, "small": 48, "medium": 12, "large": 3}
 
 
-def _test_stream(gen: Path, with_enum: bool, deadline: float):
+def _test_stream(gen: Path, with_enum: bool, deadline: float, enum_limit: int = 3000):
     """Yields (size, tests, error). A failing size is dropped; the stream continues with the others."""
     if with_enum:
         left = deadline - time.monotonic()
         try:
-            items = call(gen, "enum", {"limit": 3000}, budget=max(5.0, min(30.0, left / 3)))
+            items = call(gen, "enum", {"limit": enum_limit}, budget=max(5.0, min(30.0, left / 3)))
             enum = [it.value for it in items if isinstance(it.value, str)]
         except ScriptError as exc:
             enum = []
@@ -836,10 +994,10 @@ def _test_stream(gen: Path, with_enum: bool, deadline: float):
 
 
 def stress(ctx: Context, gen: Path | None, label: str, seconds: float,
-           targets: list[Solution] | None = None, with_enum: bool = True) -> dict:
+           targets: list[Solution] | None = None, with_enum: bool = True, enum_limit: int = 3000) -> dict:
     """Random/exhaustive inputs from `gen`; compare every remaining wrong solution with the reference."""
     stats = {"tests": 0, "invalid": 0, "unverifiable": 0, "ref_failed": 0, "batches": 0, "dupes": 0,
-             "gen_errors": 0, "errors": 0, "seconds": 0.0, "stop": ""}
+             "gen_errors": 0, "errors": 0, "seconds": 0.0, "stop": "", "enum": 0}
     if gen is None:
         stats["stop"] = "no generator"
         return stats
@@ -848,7 +1006,7 @@ def stress(ctx: Context, gen: Path | None, label: str, seconds: float,
     seen: set[str] = set()
     pool = ThreadPoolExecutor(max_workers=SETTINGS.workers)
     try:
-        for size, batch, gen_err in _test_stream(gen, with_enum, deadline):
+        for size, batch, gen_err in _test_stream(gen, with_enum, deadline, enum_limit):
             if gen_err:
                 stats["gen_errors"] += 1
                 ctx.event("gen_error", label=label, size=size, error=gen_err[:600])
@@ -873,6 +1031,8 @@ def stress(ctx: Context, gen: Path | None, label: str, seconds: float,
                     fresh.append(t)
             if not fresh:
                 continue
+            if size == "enum":
+                stats["enum"] += len(fresh)
             try:
                 _stress_batch(ctx, pool, fresh, alive, label, size, stats)
             except Exception as exc:  # noqa: BLE001 - one bad batch must not end the stress
@@ -917,6 +1077,8 @@ def _stress_batch(ctx: Context, pool: ThreadPoolExecutor, batch: list[str], aliv
         for w, o in zip(alive, res):
             if o.broken:
                 failures.setdefault(w.name, []).append((test, o))
+            else:
+                ctx.note_slow(w, test, o, f"{label}:{size}")
     for w in alive:
         # Cheap verdicts first; at most one TLE confirmation (it needs the machine alone) per batch.
         cands = sorted(failures.get(w.name, []), key=lambda x: (x[1].verdict == "TLE", len(x[0])))
@@ -935,6 +1097,8 @@ def _stress_batch(ctx: Context, pool: ThreadPoolExecutor, batch: list[str], aliv
             if o.confirmed:
                 ctx.adjudicate(w, test, o)
                 ctx.record(w, test, o, f"{label}:{size}")
+            elif o.verdict == "TLE":
+                ctx.note_slow(w, test, o, f"{label}:{size}")
 
 
 # ============================================================================ targeted analysis
@@ -1013,9 +1177,7 @@ def _history_line(i: int, test: str, o: Outcome, has_validator: bool, ref: RunRe
 
 
 FOCUS_ORDER = ["general", "edge", "tle", "gen", "rethink", "general", "gen"]
-# Targeted answers carry an analysis plus code: at 4000 tokens they were often cut off before the code, and the
-# retry re-sends the whole prompt (input tokens are the scarce hourly resource, output tokens are plentiful).
-TARGETED_MAX_TOKENS = 8192
+EXTRA_FOCUSES = ("exhaustive", "deep")  # for stubborn pairs: `run --focus exhaustive,deep`
 
 
 def _replay_siblings(ctx: Context, wrong: Solution) -> None:
@@ -1037,18 +1199,43 @@ def targeted(ctx: Context, wrong: Solution) -> None:
     tried: list[str] = saved["tried"]
     tried_set = set(tried) | ctx.rejected.get(wrong.name, set())  # tests the official judge did not accept
     start = saved["round"]
+    custom = [f.strip() for f in SETTINGS.focus_order.split(",") if f.strip()]
     for rnd in range(start, start + SETTINGS.analysis_rounds):
         if STOP.is_set() or wrong not in ctx.remaining():
             return
         maybe_repair_validator(ctx)
-        focus = FOCUS_ORDER[rnd % len(FOCUS_ORDER)]
+        focus = custom[(rnd - start) % len(custom)] if custom else FOCUS_ORDER[rnd % len(FOCUS_ORDER)]
         hist = "\n".join(history[-15:])
         temp = min(0.9, 0.3 + 0.1 * rnd)
         wa_ok = ctx.judge.wa_trusted
+        if focus == "exhaustive":
+            prompt = prompts.targeted_exhaustive(ctx.p, wrong, ctx.judge.tle_limit(wrong.name), hist, wa_ok,
+                                                 input_bytes=ctx.judge.max_input())
+            gen = build_generator(ctx, "targeted", f"tenum-{wrong.name}-r{rnd}", prompt, max_tokens=long_tokens(),
+                                  need_enum=True)
+            if gen is None:
+                history.append(f"- round {rnd}: could not build a valid exhaustive enumerator")
+            else:
+                st = stress(ctx, gen, f"targeted-enum-r{rnd}", SETTINGS.stress_seconds * 2, targets=[wrong],
+                            with_enum=True, enum_limit=20000)
+                if wrong in ctx.remaining():
+                    history.append(f"- round {rnd}: {st['enum']} enumerated small inputs plus random ones "
+                                   f"({st['tests']} valid tests in all, stopped: {st['stop']}) did not break it")
+            ctx.save_history(wrong.name, rnd + 1, history, tried)
+            continue
+        analysis = ""
+        if focus == "deep":  # step 1: a detailed comparison without code (output tokens are the cheap ones)
+            try:
+                analysis = str(ctx.llm.chat(prompts.msgs(prompts.deep_analysis(
+                    ctx.p, wrong, ctx.judge.tle_limit(wrong.name), hist, wa_ok, input_bytes=ctx.judge.max_input())),
+                    kind=f"analysis-{wrong.name}-r{rnd}",
+                    tag=ctx.p.id, temperature=temp, max_tokens=6000)).strip()[:8000]
+            except LLMError as exc:
+                ctx.event("llm_error", kind="analysis", error=str(exc)[:300])
         if focus == "gen":
             prompt = prompts.targeted_generator(ctx.p, wrong, ctx.judge.tle_limit(wrong.name), hist, wa_ok,
-                                                input_bytes=ctx.judge.input_limit())
-            gen = build_generator(ctx, "targeted", f"tgen-{wrong.name}-r{rnd}", prompt)
+                                                input_bytes=ctx.judge.max_input())
+            gen = build_generator(ctx, "targeted", f"tgen-{wrong.name}-r{rnd}", prompt, max_tokens=long_tokens())
             if gen is None:
                 history.append(f"- round {rnd}: could not build a valid biased generator")
             else:
@@ -1090,10 +1277,13 @@ def targeted(ctx: Context, wrong: Solution) -> None:
             return msg
 
         path = ctx.ask_code(f"tests-{wrong.name}-r{rnd}-{focus}",
-                            prompts.targeted(ctx.p, wrong, focus, ctx.judge.tle_limit(wrong.name), hist, wa_ok,
-                                             input_bytes=ctx.judge.input_limit()),
+                            prompts.targeted(ctx.p, wrong,
+                                             focus if focus in prompts.FOCUS and (focus != "deep" or analysis)
+                                             else "general",
+                                             ctx.judge.tle_limit(wrong.name), hist, wa_ok,
+                                             input_bytes=ctx.judge.max_input(), analysis=analysis),
                             "tests", check, prompts.tests_fix, temperature=temp,
-                            max_tokens=max(SETTINGS.llm_max_tokens, TARGETED_MAX_TOKENS))
+                            max_tokens=long_tokens())
         for t, v in rejected[:3]:
             history.append(f"- INVALID input `{_head(t, 100)}`: {v.strip()[-160:]}")
         for test in dispute_validator(ctx, wrong, list(all_rejected.items())):
@@ -1115,7 +1305,7 @@ def targeted(ctx: Context, wrong: Solution) -> None:
             ref = ctx.judge.expected(test) if o.status == "PASSED" else None  # cached: no extra run
             base = baseline(ctx, wrong) if ref is not None else (0.0, 0.0)
             history.append(_history_line(len(history) + 1, test, o, ctx.judge.validator is not None, ref,
-                                         ctx.judge.tle_limit(wrong.name), base, ctx.judge.input_limit()))
+                                         ctx.judge.tle_limit(wrong.name), base, ctx.judge.max_input()))
             if wrong not in ctx.remaining():
                 break
         # Tests written for this wrong solution often break its siblings too (no extra tokens).
