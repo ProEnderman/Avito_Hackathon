@@ -1006,7 +1006,8 @@ def targeted(ctx: Context, wrong: Solution) -> None:
         temp = min(0.9, 0.3 + 0.1 * rnd)
         wa_ok = ctx.judge.wa_trusted
         if focus == "gen":
-            prompt = prompts.targeted_generator(ctx.p, wrong, ctx.judge.tle_limit(wrong.name), hist, wa_ok)
+            prompt = prompts.targeted_generator(ctx.p, wrong, ctx.judge.tle_limit(wrong.name), hist, wa_ok,
+                                                input_bytes=ctx.judge.input_limit())
             gen = build_generator(ctx, "targeted", f"tgen-{wrong.name}-r{rnd}", prompt)
             if gen is None:
                 history.append(f"- round {rnd}: could not build a valid biased generator")
@@ -1049,7 +1050,8 @@ def targeted(ctx: Context, wrong: Solution) -> None:
             return msg
 
         path = ctx.ask_code(f"tests-{wrong.name}-r{rnd}-{focus}",
-                            prompts.targeted(ctx.p, wrong, focus, ctx.judge.tle_limit(wrong.name), hist, wa_ok),
+                            prompts.targeted(ctx.p, wrong, focus, ctx.judge.tle_limit(wrong.name), hist, wa_ok,
+                                             input_bytes=ctx.judge.input_limit()),
                             "tests", check, prompts.tests_fix, temperature=temp,
                             max_tokens=max(SETTINGS.llm_max_tokens, 4000))
         for t, v in rejected[:3]:
