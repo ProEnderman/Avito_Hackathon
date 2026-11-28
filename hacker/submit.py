@@ -126,6 +126,35 @@ def refresh_official(log=print) -> set[str] | None:
     return hacked
 
 
+def refresh_limits(log=print) -> dict[str, tuple[float, float]] | None:
+    """Per-pair time limit, TL threshold and input size limit from the server (`problems`): the jury may change
+    them during the contest (e.g. threshold 4 s -> 2 s), a local threshold that is too high hides real TLE
+    counter-tests, and an input above the size limit cannot even be uploaded. Updates judge.OFFICIAL_LIMITS and
+    judge.OFFICIAL_INPUT_BYTES; None when unavailable (then the local TL * TLE_FACTOR is used)."""
+    from .judge import OFFICIAL_INPUT_BYTES, OFFICIAL_LIMITS
+    ok, data = client("problems", timeout=60)
+    problems = data.get("problems") if ok and isinstance(data, dict) else None
+    if not isinstance(problems, list):
+        return None
+    limits: dict[str, tuple[float, float]] = {}
+    sizes: dict[str, int] = {}
+    for item in problems:
+        try:
+            tl = float(item["time_limit_seconds"])
+            limits[str(item["id"])] = (tl, float(item.get("tl_threshold_seconds") or tl))
+        except (KeyError, TypeError, ValueError):
+            continue
+        try:
+            sizes[str(item["id"])] = int(item["input_limit_bytes"])
+        except (KeyError, TypeError, ValueError):
+            pass
+    OFFICIAL_LIMITS.clear()
+    OFFICIAL_LIMITS.update(limits)
+    OFFICIAL_INPUT_BYTES.clear()
+    OFFICIAL_INPUT_BYTES.update(sizes)
+    return limits
+
+
 FAILED_AFTER_SECONDS = 300  # a submission older than this, no longer pending and not HACKED has failed
 
 

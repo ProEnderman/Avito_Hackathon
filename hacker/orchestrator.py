@@ -99,6 +99,15 @@ def run_all(problems: list[Problem], run_id: str | None = None, force: bool = Fa
             hacked = refresh_official(log=lambda m: None)
             print("[progress] " + (f"officially hacked, skipped: {', '.join(sorted(hacked)) or 'none'}"
                                    if hacked is not None else "unavailable: nothing is skipped"), flush=True)
+        from .submit import refresh_limits
+        limits = refresh_limits(log=lambda m: None)
+        if limits is None:
+            print(f"[limits] unavailable from the server: TLE above TL x {SETTINGS.tle_factor:g}", flush=True)
+        else:
+            own = {w.name for p in problems for w in p.wrongs}
+            shown = sorted(f"{pair} {th:g}s" for pair, (_, th) in limits.items() if pair in own)
+            print(f"[limits] TLE thresholds from the server: {', '.join(shown) or 'none for these problems'}",
+                  flush=True)
     submitter = None
     if submit:
         from .submit import AutoSubmitter

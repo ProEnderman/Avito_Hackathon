@@ -17,6 +17,12 @@ from .runner import COMPILE_NOTES, IS_ARM_MAC, IS_MAC, CompileError, RunResult, 
 # Prefix of a validation result meaning "the validator itself failed" (time limit, crash): the test is
 # unverifiable, which is different from "invalid", and must never be reported to the model as its mistake.
 VALIDATOR_FAILED = "VALIDATOR_FAILED:"
+# pair ("9-3") -> (time limit, TL threshold) in seconds, as the contest server reports them (submit.refresh_limits)
+OFFICIAL_LIMITS: dict[str, tuple[float, float]] = {}
+# pair -> the largest input file the server accepts, bytes (submit.refresh_limits)
+OFFICIAL_INPUT_BYTES: dict[str, int] = {}
+# Prefix of a validation result for an input larger than the server accepts: invalid whatever the validator says.
+INPUT_TOO_LARGE = "INPUT_TOO_LARGE:"
 
 
 def validator_failed(err: str | None) -> bool:
@@ -210,6 +216,7 @@ class Outcome:
     runs: int = 0
     got: str = ""        # the wrong solution's output (WA only, truncated)
     disputed: str = ""   # set when the model judged the "wrong" output acceptable
+    rss: float = 0.0     # peak memory of the wrong solution, MiB (0 = not measured)
 
     @property
     def broken(self) -> bool:
@@ -250,7 +257,14 @@ class Judge:
     # ------------------------------------------------------------- limits
     @property
     def wrong_limit(self) -> float:
+        """Local default: time_limit * TLE_FACTOR (used when the server does not report a threshold)."""
         return self.p.time_limit * SETTINGS.tle_factor
+
+    def tle_limit(self, wrong_name: str) -> float:
+        """CPU seconds above which a wrong solution counts as TLE: the official threshold of the pair when
+        the server reports one (the jury may change it during the contest), else the local default."""
+        official = OFFICIAL_LIMITS.get(wrong_name)
+        return official[1] if official else self.wrong_limit
 
     @property
     def correct_limit(self) -> float:
@@ -284,8 +298,25 @@ class Judge:
         with TIMING_LOCK.shared(), CPU_SLOTS:
             return run_cmd(cmd, inp, cpu_limit=limit, memory_mb=memory_mb)
 
+    def input_limit(self) -> int | None:
+        """The largest input (bytes) the server accepts for every wrong solution of this problem, if known."""
+        known = [OFFICIAL_INPUT_BYTES[w.name] for w in self.p.wrongs if w.name in OFFICIAL_INPUT_BYTES]
+        return min(known) if known else None
+
     def validate(self, tests: list[str]) -> list[str | None]:
-        """Per test: None = valid, an error message = invalid, VALIDATOR_FAILED... = unverifiable."""
+        """Per test: None = valid, an error message = invalid, VALIDATOR_FAILED... = unverifiable.
+        An input larger than the server accepts is invalid even if the model's validator accepts it."""
+        limit = self.input_limit()
+        sizes = [len(t.encode()) for t in tests]
+        if limit is None or all(n <= limit for n in sizes):
+            return self._validate_model(tests)
+        fit = [t for t, n in zip(tests, sizes) if n <= limit]
+        verdicts = iter(self._validate_model(fit))
+        return [next(verdicts) if n <= limit else
+                f"{INPUT_TOO_LARGE} the input is {n} bytes, the server accepts at most {limit} bytes"
+                for n in sizes]
+
+    def _validate_model(self, tests: list[str]) -> list[str | None]:
         if not tests:
             return []
         if self.validator is None:
@@ -297,7 +328,7 @@ class Judge:
             msg = str(exc)
             if len(tests) > 1 and "timed out" not in msg and "import failed" not in msg:
                 mid = len(tests) // 2  # isolate the input that kills the interpreter
-                return self.validate(tests[:mid]) + self.validate(tests[mid:])
+                return self._validate_model(tests[:mid]) + self._validate_model(tests[mid:])
             with self._lock:
                 self.validator_failures += len(tests)
             return [f"{VALIDATOR_FAILED} {msg}"] * len(tests)
@@ -353,20 +384,20 @@ class Judge:
 
     # -------------------------------------------------------------- verdict
     def _run_wrong(self, wrong: Solution, inp: str) -> RunResult:
-        res = self._run(self.wrong_cmds[wrong.name], inp, self.wrong_limit, self.p.memory_mb)
+        limit = self.tle_limit(wrong.name)
+        res = self._run(self.wrong_cmds[wrong.name], inp, limit, self.p.memory_mb)
         if res.verdict == "WALL":  # killed by the wall clock below the CPU limit: measure again alone
             with TIMING_LOCK.exclusive():
-                res = run_cmd(self.wrong_cmds[wrong.name], inp, cpu_limit=self.wrong_limit,
-                              memory_mb=self.p.memory_mb)
+                res = run_cmd(self.wrong_cmds[wrong.name], inp, cpu_limit=limit, memory_mb=self.p.memory_mb)
         return res
 
-    def _crash_outcome(self, res: RunResult) -> Outcome | None:
+    def _crash_outcome(self, res: RunResult, limit: float) -> Outcome | None:
         """Outcome for a run that did not finish normally; None when its output must be compared."""
         if res.verdict in ("RE", "MLE", "OLE"):
             return Outcome("BROKEN", res.verdict, f"exit={res.exit_code} rss={res.max_rss_mb:.0f}MB "
                                                   f"{_short(res.stderr, 200)}", res.cpu)
         if res.verdict == "TLE":
-            return Outcome("BROKEN", "TLE", f"cpu={res.cpu:.2f}s > {self.wrong_limit:.2f}s", res.cpu)
+            return Outcome("BROKEN", "TLE", f"cpu={res.cpu:.2f}s > {limit:.2f}s", res.cpu)
         if res.verdict == "WALL":
             return Outcome("PASSED", "", "inconclusive: wall-clock limit hit below the CPU limit (overload)",
                            res.cpu)
@@ -384,12 +415,14 @@ class Judge:
     def judge_many(self, wrongs: list[Solution], inp: str, exp: RunResult) -> list[Outcome]:
         """Run every wrong solution on `inp` and judge all outputs with a single checker call."""
         runs = [self._run_wrong(w, inp) for w in wrongs]
-        outcomes: list[Outcome | None] = [self._crash_outcome(r) for r in runs]
+        outcomes: list[Outcome | None] = [self._crash_outcome(r, self.tle_limit(w.name)) for w, r in zip(wrongs, runs)]
         compare = [k for k, o in enumerate(outcomes) if o is None]
         if compare:
             same = self.same_answers(inp, exp.stdout, [runs[k].stdout for k in compare])
             for k, ok in zip(compare, same):
                 outcomes[k] = self._compare_outcome(runs[k], ok, exp)
+        for o, r in zip(outcomes, runs):
+            o.rss = r.max_rss_mb  # type: ignore[union-attr]
         return outcomes  # type: ignore[return-value]
 
     def _judge_once(self, wrong: Solution, inp: str, exp: RunResult) -> Outcome:
@@ -417,9 +450,9 @@ class Judge:
                 _next_second()  # outside every lock: a clock-seeded solution needs a different seed each run
             if first.verdict == "TLE":
                 with TIMING_LOCK.exclusive():
-                    res = run_cmd(self.wrong_cmds[wrong.name], inp, cpu_limit=self.wrong_limit,
+                    res = run_cmd(self.wrong_cmds[wrong.name], inp, cpu_limit=self.tle_limit(wrong.name),
                                   memory_mb=self.p.memory_mb)
-                o = self._crash_outcome(res)
+                o = self._crash_outcome(res, self.tle_limit(wrong.name))
                 if o is None:
                     o = self._compare_outcome(res, self.same_answer(inp, exp.stdout, res.stdout), exp)
                 if k == 0 and o.broken and o.verdict != "TLE":

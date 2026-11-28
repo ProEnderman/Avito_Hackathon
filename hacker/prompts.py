@@ -87,13 +87,16 @@ Answer with the full code in one ```python block."""
 
 
 def validator_dispute(cases: list[tuple[str, str]]) -> str:
-    shown = "\n---\n".join(f"input:\n{t[:300]}\nyour validator: {err.strip()[-300:]}" for t, err in cases[:5])
+    shown = "\n---\n".join(
+        f"input of {len(t.encode())} bytes, {t.count(chr(10))} lines; its beginning:\n{t[:300]}\n"
+        f"your validator: {err.strip()[-300:]}" for t, err in cases[:5])
     return f"""Your validator REJECTS these inputs, but the reference solution handles each of them without error:
 {shown}
 
 An input is invalid only if it breaks a constraint or guarantee that the statement states for the INPUT
-(format, ranges, counts, explicit guarantees). Inputs for which the statement prescribes a special output
-(contradictory or inconsistent data, "impossible", -1, NO) are VALID.
+(format, ranges, counts, the total input size, explicit guarantees). Limits on the total size of the input
+(bytes, lines, the sum of n) are real constraints: keep them. Inputs for which the statement prescribes a
+special output (contradictory or inconsistent data, "impossible", -1, NO) are VALID.
 For each input, find the exact sentence of the statement that it violates. If there is such a sentence, keep
 that check and answer with the same code unchanged. Otherwise remove the check so that the input is accepted.
 Answer with the full code in one ```python block."""

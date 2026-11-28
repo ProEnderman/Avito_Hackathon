@@ -19,7 +19,8 @@ from typing import Callable
 
 from . import prompts
 from .config import SETTINGS
-from .judge import Judge, Outcome, tokens_equal, validator_failed
+from .judge import INPUT_TOO_LARGE, Judge, Outcome, tokens_equal, validator_failed
+from .runner import RunResult
 from .llm import LLM, LLMError, extract_json, extract_python, json_bool
 from .problem import Problem, Solution
 from .scripts import ScriptError, call, write_module
@@ -602,8 +603,8 @@ def dispute_validator(ctx: Context, wrong: Solution, rejected: list[tuple[str, s
         return []
     cases = []
     for test, err in rejected[:8]:
-        if len(cases) >= 3 or ctx.is_rejected(wrong, test):
-            continue
+        if len(cases) >= 3 or ctx.is_rejected(wrong, test) or err.startswith(INPUT_TOO_LARGE):
+            continue  # an input the server cannot even accept is not the validator's mistake
         if ctx.judge.evaluate(wrong, test, already_valid=True).broken:
             cases.append((test, err))
     if not cases:
@@ -935,9 +936,28 @@ def _stress_batch(ctx: Context, pool: ThreadPoolExecutor, batch: list[str], aliv
 
 # ============================================================================ targeted analysis
 
-def _history_line(i: int, test: str, o: Outcome, has_validator: bool) -> str:
+def _resources(o: Outcome, ref: RunResult | None, limit: float) -> str:
+    """Time and memory of the wrong solution next to the reference: tells the model which idea is 'warm'."""
+    if ref is None:
+        return f"cpu {o.cpu:.2f}s"
+    text = f"cpu {o.cpu:.2f}s vs reference {ref.cpu:.2f}s"
+    hot = []
+    if o.cpu >= 0.05 and o.cpu >= 3 * max(ref.cpu, 0.01):
+        text += f" (x{o.cpu / max(ref.cpu, 0.01):.0f})"
+        hot.append(f"time {o.cpu:.2f}s of the {limit:g}s TLE threshold")
+    if o.rss and ref.max_rss_mb:
+        text += f", memory {o.rss:.0f}MB vs {ref.max_rss_mb:.0f}MB"
+        if o.rss >= 20 and o.rss >= 3 * ref.max_rss_mb:
+            hot.append(f"memory x{o.rss / ref.max_rss_mb:.0f}")
+    if hot:
+        text += f" — much heavier than the reference ({', '.join(hot)}): SCALE THIS IDEA UP"
+    return text
+
+
+def _history_line(i: int, test: str, o: Outcome, has_validator: bool, ref: RunResult | None = None,
+                  limit: float = 0.0) -> str:
     if o.status == "PASSED":
-        res = f"did NOT break it ({o.detail}; cpu {o.cpu:.2f}s)"
+        res = f"did NOT break it ({o.detail}; {_resources(o, ref, limit)})"
     elif o.status == "INVALID":
         res = f"INVALID input: {o.detail[:300]}"
     elif o.status == "UNVERIFIABLE":
@@ -986,7 +1006,7 @@ def targeted(ctx: Context, wrong: Solution) -> None:
         temp = min(0.9, 0.3 + 0.1 * rnd)
         wa_ok = ctx.judge.wa_trusted
         if focus == "gen":
-            prompt = prompts.targeted_generator(ctx.p, wrong, ctx.judge.wrong_limit, hist, wa_ok)
+            prompt = prompts.targeted_generator(ctx.p, wrong, ctx.judge.tle_limit(wrong.name), hist, wa_ok)
             gen = build_generator(ctx, "targeted", f"tgen-{wrong.name}-r{rnd}", prompt)
             if gen is None:
                 history.append(f"- round {rnd}: could not build a valid biased generator")
@@ -1029,7 +1049,7 @@ def targeted(ctx: Context, wrong: Solution) -> None:
             return msg
 
         path = ctx.ask_code(f"tests-{wrong.name}-r{rnd}-{focus}",
-                            prompts.targeted(ctx.p, wrong, focus, ctx.judge.wrong_limit, hist, wa_ok),
+                            prompts.targeted(ctx.p, wrong, focus, ctx.judge.tle_limit(wrong.name), hist, wa_ok),
                             "tests", check, prompts.tests_fix, temperature=temp,
                             max_tokens=max(SETTINGS.llm_max_tokens, 4000))
         for t, v in rejected[:3]:
@@ -1050,7 +1070,9 @@ def targeted(ctx: Context, wrong: Solution) -> None:
                 tried_set.add(h)
                 tried.append(h)
             o = ctx.try_break(wrong, test, f"targeted-{focus}-r{rnd}", already_valid=True)
-            history.append(_history_line(len(history) + 1, test, o, ctx.judge.validator is not None))
+            ref = ctx.judge.expected(test) if o.status == "PASSED" else None  # cached: no extra run
+            history.append(_history_line(len(history) + 1, test, o, ctx.judge.validator is not None, ref,
+                                         ctx.judge.tle_limit(wrong.name)))
             if wrong not in ctx.remaining():
                 break
         # Tests written for this wrong solution often break its siblings too (no extra tokens).

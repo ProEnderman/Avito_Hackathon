@@ -135,6 +135,10 @@ def cmd_verify(args) -> None:
     if wrong is None:
         sys.exit(f"no wrong solution {args.wrong} in problem {p.id}")
     judge = Judge(p)
+    if not SETTINGS.llm_base_url.startswith("mock:"):
+        from .submit import refresh_limits
+        refresh_limits(log=lambda m: None)  # the official TLE threshold of the pair, if the server reports it
+    print(f"TLE threshold for {wrong.name}: {judge.tle_limit(wrong.name):g}s")
     test = Path(args.file).read_text(encoding="utf-8")
     o = judge.evaluate(wrong, test, already_valid=True)
     if o.broken:
