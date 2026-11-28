@@ -1180,6 +1180,134 @@ FOCUS_ORDER = ["general", "edge", "tle", "gen", "rethink", "general", "gen"]
 EXTRA_FOCUSES = ("exhaustive", "deep")  # for stubborn pairs: `run --focus exhaustive,deep`
 
 
+def _deep_plan(reply: str) -> list[dict[str, str]]:
+    data = extract_json(reply) or {}
+    rows = data.get("hypotheses")
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 4:
+        raise ValueError("Return 1 to 4 hypotheses in the JSON hypotheses array.")
+    plan = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("kind") not in ("output", "crash", "time", "memory"):
+            raise ValueError("Each hypothesis needs kind output, crash, time or memory.")
+        claim = row.get("claim")
+        if not isinstance(claim, str) or not 1 <= len(claim.strip()) <= 400:
+            raise ValueError("Each claim must be a nonempty string of at most 400 characters.")
+        plan.append({"kind": row["kind"], "claim": claim.strip()})
+    return plan
+
+
+def _case_sizes(kind: str) -> tuple[str, ...]:
+    return ("small", "intermediate", "large") if kind in ("time", "memory") else ("single",)
+
+
+def _deep_round(ctx, wrong, plan, rnd, hist, history, tried, tried_set, temperature):
+    """Judge each usable input as soon as its batch arrives; coverage only guides subsequent requests."""
+    table = [{**row, "hypothesis_id": i, "cases": _case_sizes(row["kind"])}
+             for i, row in enumerate(plan, 1)]
+    expected = {(row["hypothesis_id"], scale) for row in table for scale in row["cases"]}
+    covered = {}
+    outcomes = {}
+    rejected = {}
+    sibling_inputs = {}
+    feedback = ""
+
+    def check(path):
+        nonlocal feedback
+        items = call(path, "tests", {"tagged": True}, budget=120)
+        batch = {}
+        issues = []
+        for position, item in enumerate(items, 1):
+            row = item.value if isinstance(item.value, dict) else {"input": item.value}
+            test = row.get("input")
+            if not isinstance(test, str) or not test.strip():
+                issues.append(f"Item {position}: missing input.")
+                continue
+            slot = (row.get("hypothesis_id"), row.get("scale"))
+            labels = batch.setdefault(test, [])
+            if slot in expected:
+                labels.append((slot, str(row.get("size", ""))[:100]))
+            else:
+                issues.append(f"Item {position}: no matching hypothesis ID and scale; input checked independently.")
+
+        observations = []
+        fresh = [t for t in batch if sha1(t) not in tried_set and t not in rejected]
+        valid = []
+        for t, error in zip(fresh, ctx.judge.validate(fresh) if fresh else []):
+            if error:
+                if validator_failed(error):
+                    ctx.note_validator_failure(t, error)
+                else:
+                    rejected[t] = error
+                issues.append(f"{batch[t] or 'unlabelled'}: {error[-240:]}")
+                ctx.event("deep_invalid", wrong=wrong.name, round=rnd, sha=sha1(t),
+                          labels=batch[t], error=error[-400:])
+                continue
+            valid.append(t)
+        for t in valid:
+            if STOP.is_set() or wrong not in ctx.remaining():
+                break
+            key = sha1(t)
+            tried_set.add(key)
+            tried.append(key)
+            outcome = ctx.try_break(wrong, t, f"targeted-deep-r{rnd}", already_valid=True)
+            ref = ctx.judge.expected(t) if outcome.status == "PASSED" or outcome.broken else None
+            metrics = dict(status=outcome.status, verdict=outcome.verdict, cpu=outcome.cpu, memory_mb=outcome.rss,
+                           reference_cpu=ref.cpu if ref else None, reference_memory_mb=ref.max_rss_mb if ref else None)
+            outcomes[key] = metrics
+            sibling_inputs[key] = t
+            history.append(_history_line(len(history) + 1, t, outcome, ctx.judge.validator is not None, ref,
+                                         ctx.judge.tle_limit(wrong.name)))
+            ctx.event("deep_input", wrong=wrong.name, round=rnd, sha=key, size=len(t.encode()), **metrics)
+
+        for t, labels in batch.items():
+            key = sha1(t)
+            if key not in outcomes:
+                continue
+            metrics = outcomes[key]
+            for slot, dimension in labels:
+                if slot in covered or metrics["status"] not in ("PASSED", "BROKEN"):
+                    continue
+                i, scale = slot
+                if key in {v for (j, _), v in covered.items() if j == i}:
+                    issues.append(f"H{i} {scale}: same input as another size of this hypothesis.")
+                    continue
+                covered[slot] = key
+                ctx.event("deep_test", wrong=wrong.name, round=rnd, sha=key, hypothesis=i, scale=scale,
+                          dimension=dimension, size=len(t.encode()), **metrics)
+                measurement = (f"H{i} {scale} ({dimension}, {len(t.encode())} bytes): "
+                               f"{metrics['verdict'] or metrics['status']}, CPU {metrics['cpu']} vs "
+                               f"{metrics['reference_cpu']} s, RSS {metrics['memory_mb']} vs "
+                               f"{metrics['reference_memory_mb']} MiB.")
+                history.append(f"- {plan[i - 1]['claim']} — {measurement}")
+                observations.append(measurement)
+        missing = sorted(expected - covered.keys())
+        feedback = (f"{len(items)} items received, {len(fresh)} fresh inputs considered, "
+                    f"{len(outcomes)} distinct inputs executed this round. Missing checks: "
+                    + ", ".join(f"H{i} {scale}" for i, scale in missing)
+                    + ". Return only those missing checks. " + " ".join(issues[:8] + observations))
+        ctx.event("deep_batch", wrong=wrong.name, round=rnd, missing=missing, feedback=feedback)
+        if STOP.is_set() or wrong not in ctx.remaining() or not missing:
+            return None
+        return feedback
+
+    prompt = prompts.targeted(ctx.p, wrong, "deep", ctx.judge.tle_limit(wrong.name), hist, ctx.judge.wa_trusted,
+                              input_bytes=ctx.judge.max_input(), analysis=json.dumps(table, ensure_ascii=False))
+    ctx.ask_code(f"tests-{wrong.name}-r{rnd}-deep", prompt, "tests", check, prompts.tests_fix,
+                 temperature=temperature, max_tokens=long_tokens())
+    if wrong in ctx.remaining() and not STOP.is_set():
+        for t in dispute_validator(ctx, wrong, list(rejected.items())):
+            ctx.try_break(wrong, t, f"targeted-deep-r{rnd}-disputed")
+    for other in ctx.remaining():
+        if other.name != wrong.name:
+            for t in sibling_inputs.values():
+                if STOP.is_set() or other not in ctx.remaining():
+                    break
+                ctx.try_break(other, t, f"targeted-deep-r{rnd}(for {wrong.name})", already_valid=True)
+    if feedback:
+        history.append(feedback)
+    ctx.save_history(wrong.name, rnd + 1, history, tried)
+
+
 def _replay_siblings(ctx: Context, wrong: Solution) -> None:
     """Counter-tests of the other wrong solutions often break this one too (costs CPU only)."""
     for name in sorted(ctx.found):
@@ -1223,15 +1351,27 @@ def targeted(ctx: Context, wrong: Solution) -> None:
                                    f"({st['tests']} valid tests in all, stopped: {st['stop']}) did not break it")
             ctx.save_history(wrong.name, rnd + 1, history, tried)
             continue
-        analysis = ""
-        if focus == "deep":  # step 1: a detailed comparison without code (output tokens are the cheap ones)
-            try:
-                analysis = str(ctx.llm.chat(prompts.msgs(prompts.deep_analysis(
-                    ctx.p, wrong, ctx.judge.tle_limit(wrong.name), hist, wa_ok, input_bytes=ctx.judge.max_input())),
-                    kind=f"analysis-{wrong.name}-r{rnd}",
-                    tag=ctx.p.id, temperature=temp, max_tokens=6000)).strip()[:8000]
-            except LLMError as exc:
-                ctx.event("llm_error", kind="analysis", error=str(exc)[:300])
+        plan = []
+        if focus == "deep":
+            prompt = prompts.deep_analysis(ctx.p, wrong, ctx.judge.tle_limit(wrong.name), hist, wa_ok,
+                                           input_bytes=ctx.judge.max_input())
+            feedback = ""
+            for _ in range(2):
+                try:
+                    reply = ctx.llm.chat(prompts.msgs(prompt + feedback), kind=f"analysis-{wrong.name}-r{rnd}",
+                                         tag=ctx.p.id, temperature=temp, max_tokens=max(6000, SETTINGS.llm_max_tokens))
+                    plan = _deep_plan(reply)
+                except ValueError as exc:
+                    feedback = f"\nThe previous response did not meet the format. {exc}"
+                    ctx.event("invalid_deep_plan", wrong=wrong.name, round=rnd, error=str(exc))
+                    continue
+                except LLMError as exc:
+                    ctx.event("llm_error", kind="analysis", error=str(exc)[:300])
+                break
+            if plan:
+                ctx.event("deep_plan", wrong=wrong.name, round=rnd, hypotheses=plan)
+                _deep_round(ctx, wrong, plan, rnd, hist, history, tried, tried_set, temp)
+                continue
         if focus == "gen":
             prompt = prompts.targeted_generator(ctx.p, wrong, ctx.judge.tle_limit(wrong.name), hist, wa_ok,
                                                 input_bytes=ctx.judge.max_input())
@@ -1278,10 +1418,10 @@ def targeted(ctx: Context, wrong: Solution) -> None:
 
         path = ctx.ask_code(f"tests-{wrong.name}-r{rnd}-{focus}",
                             prompts.targeted(ctx.p, wrong,
-                                             focus if focus in prompts.FOCUS and (focus != "deep" or analysis)
+                                             focus if focus in prompts.FOCUS and focus != "deep"
                                              else "general",
                                              ctx.judge.tle_limit(wrong.name), hist, wa_ok,
-                                             input_bytes=ctx.judge.max_input(), analysis=analysis),
+                                             input_bytes=ctx.judge.max_input()),
                             "tests", check, prompts.tests_fix, temperature=temp,
                             max_tokens=long_tokens())
         for t, v in rejected[:3]:
@@ -1302,10 +1442,11 @@ def targeted(ctx: Context, wrong: Solution) -> None:
                 tried_set.add(h)
                 tried.append(h)
             o = ctx.try_break(wrong, test, f"targeted-{focus}-r{rnd}", already_valid=True)
-            ref = ctx.judge.expected(test) if o.status == "PASSED" else None  # cached: no extra run
-            base = baseline(ctx, wrong) if ref is not None else (0.0, 0.0)
-            history.append(_history_line(len(history) + 1, test, o, ctx.judge.validator is not None, ref,
-                                         ctx.judge.tle_limit(wrong.name), base, ctx.judge.max_input()))
+            ref = ctx.judge.expected(test) if o.status == "PASSED" else None
+            base = baseline(ctx, wrong) if o.status == "PASSED" else (0.0, 0.0)
+            line = _history_line(len(history) + 1, test, o, ctx.judge.validator is not None, ref,
+                                 ctx.judge.tle_limit(wrong.name), base, ctx.judge.max_input())
+            history.append(line)
             if wrong not in ctx.remaining():
                 break
         # Tests written for this wrong solution often break its siblings too (no extra tokens).

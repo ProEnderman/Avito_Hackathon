@@ -148,11 +148,21 @@ def _gen_one(mod, seed, size):
     return _as_text(mod.gen(random.Random(seed), size))
 
 
-def _tests_list(mod):
+def _tests_list(mod, tagged=False):
     r = mod.tests()
-    if isinstance(r, (str, bytes, bytearray)):
+    if isinstance(r, (str, bytes, bytearray, dict)):
         r = [r]
-    return [_as_text(t) for t in itertools.islice(r, MAX_TESTS)]
+    results = []
+    for t in itertools.islice(r, MAX_TESTS):
+        if tagged and isinstance(t, dict):
+            row = {k: v for k, v in t.items() if k in ("hypothesis_id", "scale", "size")
+                   and type(v) in (int, str)}
+            if isinstance(t.get("input"), (str, bytes, bytearray)):
+                row["input"] = _as_text(t["input"])
+            results.append(row)
+        else:
+            results.append(_as_text(t))
+    return results
 
 
 def _enum_list(mod, limit):
@@ -187,7 +197,7 @@ def run(path, mode, payload, emit):
     if mode in ("tests", "enum"):
         left = max(1.0, deadline - time.monotonic())
         if mode == "tests":
-            one = _run_jobs([lambda: _tests_list(mod)], left, deadline + 1)[0][0]
+            one = _run_jobs([lambda: _tests_list(mod, payload.get("tagged", False))], left, deadline + 1)[0][0]
         else:
             one = _run_jobs([lambda: _enum_list(mod, int(payload.get("limit", 3000)))], left, deadline + 1)[0][0]
         if "error" in one:

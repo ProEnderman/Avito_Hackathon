@@ -83,7 +83,11 @@ class LLM:
     def __init__(self, log_dir: Path | None = None):
         self.log_dir = log_dir
         self._sem = threading.Semaphore(SETTINGS.llm_concurrency)
-        self._seq = itertools.count(1)
+        previous = (log_dir.glob("*.json") if log_dir else ())
+        last_id = max((int(p.name.split("-", 1)[0]) for p in previous
+                       if p.name.split("-", 1)[0].isdigit()), default=0)
+        self._seq = itertools.count(last_id + 1)
+        self._journal_lock = threading.Lock()
         self._lock = threading.Lock()
         self.calls = 0
         self.failed_calls = 0
@@ -146,6 +150,10 @@ class LLM:
         max_tokens = max_tokens or SETTINGS.llm_max_tokens
         est_in = estimate_prompt_tokens(messages)
         start = time.monotonic()
+        call_id = next(self._seq)
+        label = f"#{call_id:05d} task={tag} {kind}"
+        self._journal(f"REQUEST {label} model={SETTINGS.llm_model} max_tokens={max_tokens}",
+                      "\n\n".join(f"[{m['role']}]\n{m['content']}" for m in messages))
         try:
             if SETTINGS.llm_base_url.startswith("mock:"):
                 with self._sem:
@@ -156,16 +164,22 @@ class LLM:
                     with self._lock:
                         self.calls += 1
             else:
-                reply = self._remote(messages, temperature, max_tokens, est_in)
+                reply = self._remote(messages, temperature, max_tokens, est_in, label)
         except Exception as exc:  # noqa: BLE001 - every client-side failure becomes an LLMError
             with self._lock:
                 self.failed_calls += 1
-            self._log(kind, tag, messages, f"<<ERROR>> {exc!r}", {}, time.monotonic() - start, temperature, "")
+            self._journal(f"ERROR {label} elapsed={time.monotonic() - start:.1f}s", str(exc))
+            self._log(call_id, kind, tag, messages, f"<<ERROR>> {exc!r}", {}, time.monotonic() - start,
+                      temperature, "", max_tokens)
             if isinstance(exc, LLMError):
                 raise
             raise LLMError(f"unexpected client error: {exc!r}") from exc
-        self._log(kind, tag, messages, str(reply), reply.usage, time.monotonic() - start, temperature,
-                  reply.finish_reason)
+        seconds = time.monotonic() - start
+        self._journal(f"RESPONSE {label} elapsed={seconds:.1f}s finish={reply.finish_reason} "
+                      f"tokens_in={reply.usage.get('prompt_tokens', '?')} "
+                      f"tokens_out={reply.usage.get('completion_tokens', '?')}", str(reply))
+        self._log(call_id, kind, tag, messages, str(reply), reply.usage, seconds, temperature,
+                  reply.finish_reason, max_tokens)
         return reply
 
     def ping(self) -> str:
@@ -284,7 +298,7 @@ class LLM:
                 print("[llm] API is available again", flush=True)
             self._pause_started = 0.0
 
-    def _remote(self, messages, temperature, max_tokens, est_in) -> Reply:
+    def _remote(self, messages, temperature, max_tokens, est_in, label) -> Reply:
         if not SETTINGS.llm_base_url:
             raise self._disable("LLM_BASE_URL is not set (see .env.example)")
         if not SETTINGS.llm_api_key:
@@ -302,6 +316,7 @@ class LLM:
         headers = {"Content-Type": "application/json; charset=utf-8",
                    "Authorization": f"Bearer {SETTINGS.llm_api_key}"}
         last, charged, attempt = "?", 0, 0
+        http_attempt = 0
         est_out = max_tokens
         while attempt < 6:
             self._wait_if_paused()  # outside the concurrency slot
@@ -311,7 +326,13 @@ class LLM:
                 if not wait:
                     used = None
                     try:
+                        http_attempt += 1
+                        self._journal(f"HTTP attempt={http_attempt} {label} timeout={SETTINGS.llm_timeout:g}s", "")
+                        sent_at = time.monotonic()
                         kind, info = self._post(url, body, headers)
+                        if kind != "ok":
+                            self._journal(f"HTTP failure {label} attempt={http_attempt} "
+                                          f"elapsed={time.monotonic() - sent_at:.1f}s", info["msg"])
                         if kind == "ok":
                             usage = info.usage
                             if usage.get("prompt_tokens") is None and usage.get("completion_tokens") is None:
@@ -428,14 +449,26 @@ class LLM:
                     return cand.read_text(encoding="utf-8")
         raise LLMError(f"mock: no canned answer for kind={kind!r} tag={tag!r} in {base}")
 
-    def _log(self, kind, tag, messages, text, usage, seconds, temperature, finish_reason):
+    def _journal(self, header: str, body: str) -> None:
+        if self.log_dir is None:
+            return
+        with self._journal_lock:
+            try:
+                self.log_dir.mkdir(parents=True, exist_ok=True)
+                with (self.log_dir / "dialogue.log").open("a", encoding="utf-8") as stream:
+                    print(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] {header}\n{body}", file=stream)
+            except OSError as exc:
+                print(f"[llm] cannot write dialogue log: {exc}", flush=True)
+
+    def _log(self, call_id, kind, tag, messages, text, usage, seconds, temperature, finish_reason, max_tokens):
         if not self.log_dir:
             return
         try:
             self.log_dir.mkdir(parents=True, exist_ok=True)
-            name = f"{next(self._seq):05d}-{tag or 'x'}-{kind}.json".replace("/", "_")
+            name = f"{call_id:05d}-{tag or 'x'}-{kind}.json".replace("/", "_")
             (self.log_dir / name).write_text(json.dumps({
-                "kind": kind, "tag": tag, "seconds": round(seconds, 2), "temperature": temperature,
+                "call_id": call_id, "kind": kind, "tag": tag, "max_tokens": max_tokens,
+                "seconds": round(seconds, 2), "temperature": temperature,
                 "finish_reason": finish_reason, "usage": usage, "messages": messages, "response": text,
             }, ensure_ascii=False, indent=1), encoding="utf-8")
         except OSError:

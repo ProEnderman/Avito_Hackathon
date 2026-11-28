@@ -6,7 +6,7 @@ import difflib
 from .config import SETTINGS
 from .problem import Problem, Solution
 
-PROMPTS_VERSION = "4"  # part of the asset cache key: bump when prompts change meaningfully
+PROMPTS_VERSION = "5"  # part of the asset cache key: bump when prompts change meaningfully
 
 SYSTEM = (
     "You are an expert competitive programmer and a professional tester who hacks solutions on "
@@ -73,9 +73,7 @@ Rules:
   use deep recursion.
 - Check guarantees, not just ranges. If a guarantee is hard to verify exactly, verify it with a correct
   algorithm anyway (e.g. BFS for connectivity).
-- Do NOT reject inputs for which the statement prescribes a special output (contradictory or
-  inconsistent data, "impossible", -1, NO): such inputs are VALID and must be accepted. Check only the
-  constraints stated for the input itself (format, ranges, counts, explicit guarantees).
+- Enforce only the input requirements stated in the problem.
 """
 
 
@@ -107,8 +105,7 @@ def validator_dispute(cases: list[tuple[str, str]]) -> str:
 
 An input is invalid only if it breaks a constraint or guarantee that the statement states for the INPUT
 (format, ranges, counts, the total input size, explicit guarantees). Limits on the total size of the input
-(bytes, lines, the sum of n) are real constraints: keep them. Inputs for which the statement prescribes a
-special output (contradictory or inconsistent data, "impossible", -1, NO) are VALID.
+(bytes, lines, the sum of n) are real constraints: keep them.
 For each input, find the exact sentence of the statement that it violates. If there is such a sentence, keep
 that check and answer with the same code unchanged. Otherwise remove the check so that the input is accepted.
 Answer with the full code in one ```python block."""
@@ -214,16 +211,13 @@ Write a Python 3 module with two functions:
    Every input, "large" included, must be at most {cap} bytes in total (count each newline): larger files are
    rejected, so build "large" inputs to fit.
    Use only `rng` for randomness. {GEN_FOCUS.get(focus, focus)}
-   If the statement guarantees that a solution exists (a valid tournament, a connected graph, consistent
-   data), build a random valid SOLUTION first and derive the input from it, so every input is valid.
-   In "tiny" and "small" also produce the special cases of the statement (answers -1 or 0, impossible or
-   contradictory data) and many equal values.
+   Derive the input domain from the statement and cover its allowed range.
 
 2. `enumerate_small() -> list[str]` — an EXHAUSTIVE list (at most 2000 items) of all valid inputs with
    the smallest parameters (brute-force enumeration of tiny cases).
 
 `gen` is called thousands of times: every call must be fast (well under 0.1 s), so compute expensive data
-(tables of special values, primes, Fibonacci numbers, ...) once at module level, not inside `gen`.
+once at module level, not inside `gen`.
 
 Every produced input MUST satisfy every constraint and guarantee of the statement, otherwise it is useless.
 `import random` at the top.
@@ -241,121 +235,24 @@ Fix the module (keep both functions) and answer with the full corrected code in 
 # --------------------------------------------------------------------------- targeted analysis
 
 FOCUS = {
-    "general": (
-        "Find an input on which the WRONG solution prints a WRONG ANSWER or crashes (RUNTIME ERROR).\n"
-        "Step 1. List every check, guard and special output of the REFERENCE (impossible or contradictory "
-        "data, answers -1/0, n=1, empty answer, limits it raises such as sys.setrecursionlimit or "
-        "sys.set_int_max_str_digits) and say whether the WRONG solution has it. A missing one is a bug: build "
-        "an input that needs it.\n"
-        "Step 2. Inspect the WRONG solution for the classic bugs:\n"
-        "- a special-case branch or early exit (if x == y: print ...) that skips checks done elsewhere; "
-        "try/except that prints a constant; hard-coded magic numbers;\n"
-        "- a constant bound smaller than the statement allows (loop ranges, array sizes, precomputed tables, "
-        "caps like range(10000) or z = 300): test just beyond it;\n"
-        "- copy-paste asymmetry: a variable used where its twin was meant (start/end, hours/minutes, x/y, "
-        "i/j): test where the twins differ;\n"
-        "- DP: wrong initial state, 'set once' instead of max/min, wrong loop bounds, negative indices (Python "
-        "wraps them silently);\n"
-        "- greedy or floating-point shortcuts where the reference is exact: tiny inputs with ties and close "
-        "ratios;\n"
-        "- integer overflow (int32 products, int64 sums), truncating division, Python int() over 4300 digits, "
-        "recursion depth.\n"
-        "Simulate the wrong solution by hand on each input to make sure its output differs from the reference."
-    ),
-    "tle": (
-        "OBJECTIVE: valid inputs on which the WRONG solution runs out of TIME (or MEMORY: an exploding structure "
-        "counts too) while the REFERENCE stays well within the limits. The wrong solution may well print correct "
-        "answers: look for WASTED WORK, not for a logic bug.\n"
-        "Step 1. Find the exact bottleneck. For every loop, recursion, queue/stack/heap and container operation "
-        "of the WRONG solution write a work formula (iterations, states, calls, comparisons, allocations, the "
-        "cost of each expensive operation), plug in the maximum allowed values and compare with the REFERENCE. "
-        "Count fixed start-up work (precomputing tables up to the maximum): it is paid on every test and the "
-        "per-query work comes on top of it. The budget (C++ ~3e8 simple operations per second, Python ~1e7, one "
-        "input() or print() call ~50 of them) is for estimates only. Drop a hypothesis whose real cost turns out "
-        "small (e.g. a hash table whose buckets really hold 0-1 elements).\n"
-        "Step 2. Compare constant factors, not only complexity: when the TLE threshold is close to the time "
-        "limit, the same complexity with a 2-3x larger constant is enough (per-line I/O versus one bulk read, "
-        "recursion versus loops, lists of lists, big-integer arithmetic, an extra pass, a hash set where the "
-        "reference uses an array).\n"
-        "Step 3. Make the input reach the expensive branch and keep it active: avoid early exits, pruning, "
-        "short-circuit conditions, cache hits, deduplication and amortization that would make the WRONG solution "
-        "fast; read the code before choosing equal or distinct values, hits or misses, sorted or shuffled order.\n"
-        "Step 4. Classic sources of blow-up:\n"
-        "- an element can be pushed/visited more than once (no visited mark when pushing, no memoization): the "
-        "work equals the NUMBER OF PATHS or states, which can be exponential;\n"
-        "- per-query or per-vertex work that rescans everything (all edges, all elements), linear membership "
-        "tests, repeated sorting or rebuilding of a structure; clearing O(MAXN) arrays for every test case;\n"
-        "- nested loops whose inner bound depends on the data (equal elements, long common prefixes, sorted "
-        "input, late matches or no matches);\n"
-        "- string / big-integer operations whose cost grows with length: concatenation or slicing in a loop, "
-        "comparing long strings, repeated conversion, building numbers digit by digit with powers;\n"
-        "- deep recursion (path-like graphs, degenerate trees, long chains of calls): stack overflow or slow "
-        "calls;\n"
-        "- hash containers (unordered_map/set) with colliding keys; hand-written quicksort on sorted data;\n"
-        "- slow I/O: cin without sync_with_stdio(false), endl in a loop, input() per line in Python;\n"
-        "- memory: arrays or tables sized n*n or by the value range, a queue/stack/dict that keeps growing, "
-        "copies of containers in a loop; every Python object costs 30-100 bytes.\n"
-        "Step 5. Build the inputs from worst-case shapes, scaled to the MAXIMUM the constraints allow:\n"
-        "- graphs: long path, star, dense/complete graph, CHAIN OF DIAMONDS (layers of 2-3 vertices, each "
-        "fully connected to the next layer: 2^k shortest paths), grid, two cliques joined by a bridge, deep "
-        "tree;\n"
-        "- arrays: all equal, sorted ascending/descending, alternating, all values at the maximum;\n"
-        "- strings and numbers: one letter repeated, long common prefix with distinct tails, periodic "
-        "strings, numbers of maximum length;\n"
-        "- several test cases: the maximum number of smallest cases, and one maximum case.\n"
-        "Step 6. Optimize under ALL constraints at once: count the exact byte size (newlines included) and stay "
-        "a little below the input size limit; respect sums over test cases, counts, ranges and guarantees. Do "
-        "not just maximize n: split the budget between n, queries, value length and the number of cases by the "
-        "cost PER BYTE (a few huge items whose cost grows with length versus the maximum number of tiny items "
-        "with per-line and per-query overhead) and take the allocation with the most expensive work.\n"
-        "Step 7. Use the measured previous attempts: if a valid case made the WRONG solution much slower than "
-        "the REFERENCE without breaking it, keep its data shape and scale the responsible parameter; if it is "
-        "already at the maximum, change the distribution or the order instead of repeating it; if the reference "
-        "also became slow or either solution crashed, reduce that demand and look for a better differential "
-        "bottleneck.\n"
-        "Aim clearly above the TLE threshold given in the limits (at least 1.5x it) with the REFERENCE "
-        "comfortably below its time limit. The harness measures both solutions: never invent timings."
-    ),
-    "edge": (
-        "Focus on BOUNDARIES: minimal and maximal sizes, values at the limits of every range, integer "
-        "overflow (int32 2^31-1, int64 2^63-1), zero/one/equal elements, empty answers, special cases "
-        "described in the statement, precision issues, off-by-one in loops and comparisons. If the input "
-        "has several test cases: a large case followed by small ones (state not reset), many identical "
-        "cases, the maximum number of minimal cases.\n"
-        "Also: inputs where nothing fits or the answer is 0 or empty; inputs for which the statement "
-        "prescribes a special output (-1, 0, impossible, contradictory data). Geometry: the point exactly on a "
-        "vertex or an edge, horizontal and vertical edges, concave polygons, a ray through a vertex, collinear "
-        "points, degenerate shapes (n = 1, 2), the point outside on each side."
-    ),
+    "general": "Compare the implementations and derive valid inputs on which their observable results differ.",
+    "tle": ("Derive a resource-use hypothesis from the two implementations. Estimate the work and choose "
+            "valid input sizes within the byte budget. Refine your estimates using the measured timings."),
+    "edge": "Derive the boundaries of the input domain from the statement and check the implementations there.",
     "rethink": (
         "All previous hypotheses failed. If an attempt in the history was much heavier than the reference "
         "(time or memory), first push that same idea to the maximum the constraints allow. Otherwise re-read "
         "the wrong solution from scratch, simulate it by hand on small inputs, and find a DIFFERENT "
         "behavioural difference from the reference solution (a wrong answer, a crash or wasted work)."
     ),
-    "deep": (
-        "Turn the detailed comparison above into tests: write at least one input for every condition you listed, "
-        "most likely first, each as small as possible."
-    ),
+    "deep": "Use the hypothesis IDs in the table above to label your checks.",
 }
 
 
-def _focus(focus: str) -> str:
-    text = FOCUS[focus]
-    if focus == "general" and not _int_limit_active():
-        # The judge converts int <-> str without a digit limit: never send the model after that "bug".
-        text = text.replace(" or sys.set_int_max_str_digits", "").replace(", Python int() over 4300 digits", "")
-    return text
-
-
 def _py_hint() -> str:
-    hint = ("The wrong solution is Python: the default recursion limit is about 1000 (deeper recursion is a "
-            "runtime error); every input()/print() call and every interpreted loop step is far slower than in "
-            "C++, so about 1e6 short lines or 1e7 loop steps already take seconds.")
-    if not _int_limit_active():
-        hint += (" The judge has NO limit on the length of int <-> str conversions: int() of a 5000-digit string "
-                 "works there, so do not count on it.")
-    return hint + "\n"
+    if _int_limit_active():
+        return ""
+    return "The judge runs Python with the decimal integer conversion length limit disabled.\n"
 
 
 def _diff(p: Problem, wrong: Solution) -> str:
@@ -410,20 +307,27 @@ runtime). Build large inputs with loops or joins, never long literals; tests() m
 seconds. Every input must satisfy all constraints exactly. Do not repeat inputs listed in the previous attempts.
 """
 
+DEEP_ANSWER = """Return only one Python block defining tests() -> list[dict]. Each item has
+"hypothesis_id" (integer from the table), "scale" (one of its cases), "size" (the actual problem
+dimensions as a short string) and "input" (a complete valid input string). Order is arbitrary.
+For time and memory use the same input family at several parameter values. Construct inputs in code.
+Return the inputs you can generate within the stated constraints. After feedback supply only missing
+or corrected items. The harness measures both programs."""
+
 
 def targeted(p: Problem, wrong: Solution, focus: str, tle_limit: float, history: str, wa_ok: bool = True,
              input_bytes: int | None = None, analysis: str = "") -> str:
     hist = f"\n## Previous attempts on this wrong solution\n{history}\n" if history else ""
-    deep = f"\n## Your detailed comparison of the two solutions\n{analysis}\n" if analysis else ""
+    deep = f"\n## Hypothesis table\n{analysis}\n" if analysis else ""
     return f"""{_statement(p)}
 {_limits(p, tle_limit, input_bytes)}
 {_reference(p, wrong)}
 {_code("WRONG solution — it fails on at least one valid test", wrong)}
 {_diff(p, wrong)}{hist}{deep}
 ## Task
-{_focus(focus)}
+{FOCUS[focus]}
 {_py_hint() if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}
-{TLE_ANSWER if focus == "tle" else ANSWER}"""
+{DEEP_ANSWER if focus == "deep" else TLE_ANSWER if focus == "tle" else ANSWER}"""
 
 
 def targeted_generator(p: Problem, wrong: Solution, tle_limit: float, history: str, wa_ok: bool = True,
@@ -456,14 +360,14 @@ def deep_analysis(p: Problem, wrong: Solution, tle_limit: float, history: str, w
 {_code("WRONG solution — it fails on at least one valid test", wrong)}
 {_diff(p, wrong)}{hist}
 ## Task
-Many tests did not break the WRONG solution yet, so the bug is subtle. Do NOT write code now.
-Compare the WRONG solution with the reference solution and with the statement, statement by statement.
-For every place where their behaviour can differ, write: (1) the exact input condition that triggers it,
-(2) what the wrong solution does differently there (wrong answer, crash, slowness), (3) a concrete small input
-that satisfies the condition. Consider integer overflow and types, off-by-one and loop bounds, special values
-(0, 1, maximum, negative, equal elements, duplicates), empty or single-element cases, ordering and ties,
-precision, uninitialised or stale state between test cases, recursion depth, worst-case running time.
-{_py_hint() if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}List at least 5 candidates, most likely first. Skip the ideas the previous attempts already refuted.
+Compare both programs with the statement. Check their answers and their resource use independently.
+Return only a JSON object with a "hypotheses" array of 1 to 4 entries, most plausible first.
+Each entry has a "kind" (output for an incorrect answer, crash for an execution error,
+time for CPU consumption, or memory for peak memory) and a "claim" of at most 400 characters.
+State the observable difference and the condition needed to test it. For a resource hypothesis identify
+the size parameter and explain why measured costs should differ. Use only hypotheses supported by the
+given code and statement. Account for earlier measurements. No preamble, code or worked examples.
+{_py_hint() if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}
 """
 
 

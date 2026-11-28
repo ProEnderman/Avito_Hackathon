@@ -46,6 +46,51 @@ def eq(a, b, msg=""):
 # ----------------------------------------------------------------------------- comparison and parsing
 
 @test
+def deep_hypothesis_handoff():
+    from hacker.strategies import _deep_plan
+
+    rows = [{"kind": "output", "claim": "Observe the printed result."},
+            {"kind": "time", "claim": "Compare processing cost at several sizes."}]
+    # The last complete hypothesis used to disappear after the first 8000 characters.
+    response = '{"hypotheses":[' + json.dumps(rows[0]) + ',' + ' ' * 8100 + json.dumps(rows[1]) + ']}'
+    eq(_deep_plan(response), rows)
+
+
+@test
+def partial_deep_batch():
+    import shutil
+    import subprocess
+
+    root = TMP / "partial"
+    problem = root / "problems/t2"
+    problem.mkdir(parents=True)
+    for name in ("statement.md", "t2-correct.py"):
+        shutil.copy(ROOT / "selftest/problems/t2" / name, problem / name)
+    (problem / "t2-1.py").write_text(
+        "n=int(input()); a=list(map(int,input().split()))\n"
+        "print(1 if a==[1,9,2] else a.index(max(a))+1)\n")
+    mock = root / "mock/t2"
+    shutil.copytree(ROOT / "selftest/mock/t2", mock)
+    plan = [{"kind": "output", "claim": "Compare the index."}, {"kind": "time", "claim": "Measure scan cost."}]
+    (mock / "analysis.md").write_text(json.dumps({"hypotheses": plan}))
+    rows = [{"input": "3\n1 9 2\n", "scale": "small", "hypothesis_id": 2},
+            {"input": "3\n1 9 2\n", "scale": "single", "hypothesis_id": 1},
+            {"input": "0\n", "scale": "large", "hypothesis_id": 2}]
+    (mock / "tests.md").write_text("def tests():\n    return " + repr(rows))
+    env = dict(os.environ, LLM_BASE_URL="mock:" + str(root / "mock"), OUT_DIR=str(root / "out"),
+               RUNS_DIR=str(root / "runs"), BUILD_DIR=str(root / "build"), CONFIRM_RUNS="3")
+    subprocess.run([sys.executable, "-m", "hacker", "run", "--problems", str(root / "problems"),
+                    "--focus", "deep", "--rounds", "1", "--stress-seconds", "0", "--run-id", "check"],
+                   cwd=ROOT, env=env, check=True, capture_output=True, timeout=90)
+    meta = json.loads((root / "out/t2/t2-1.json").read_text())
+    eq((meta["verdict"], meta["confirmed"], meta["runs"]), ("WA", 3, 3))
+    events = [json.loads(line) for line in (root / "runs/check/t2/events.jsonl").read_text().splitlines()]
+    eq(sum(e["event"] == "deep_input" for e in events), 1, "one evaluation before normal confirmations")
+    eq(sum(e["event"] == "deep_invalid" for e in events), 1)
+    eq({e["hypothesis"] for e in events if e["event"] == "deep_test"}, {1, 2})
+
+
+@test
 def tokens_comparison():
     assert tokens_equal("0.5", "0.5000001")
     assert not tokens_equal("0.5", "nan") and not tokens_equal("0.5", "-nan") and not tokens_equal("12.25", "NaN")
@@ -548,9 +593,9 @@ class _FakeAPI:
         SETTINGS.llm_api_key = "test-key"
         SETTINGS.llm_timeout = 5
 
-    def run(self, plan, **kw):
+    def run(self, plan, log_dir=None, **kw):
         self.plan, self.requests = list(plan), 0
-        llm = LLM()
+        llm = LLM(log_dir)
         llm.backoff_scale = 0.001
         try:
             return llm, llm.chat([{"role": "user", "content": "hi"}], kind="t", **kw), None
@@ -561,8 +606,12 @@ class _FakeAPI:
 @test
 def llm_client_errors():
     api = _FakeAPI()
-    llm, reply, err = api.run([("incomplete",), ("ok", "hello")])
+    log_dir = TMP / "retry-log"
+    llm, reply, err = api.run([("incomplete",), ("ok", "hello")], log_dir=log_dir)
     eq((reply, api.requests), ("hello", 2), "IncompleteRead is retried")
+    journal = (log_dir / "dialogue.log").read_text(encoding="utf-8")
+    assert journal.index("HTTP attempt=1") < journal.index("IncompleteRead") < journal.index("HTTP attempt=2")
+    assert "elapsed=" in journal.split("IncompleteRead")[0]
     llm, reply, err = api.run([("status", 504, {"error": "gateway"}, {})] * 6)
     assert isinstance(err, LLMError) and api.requests == 2, (err, api.requests)  # at most 2 charged failures
     llm, reply, err = api.run([("status", 429, {"detail": "Rate limit exceeded: 10 per 1 minute"}, {"Retry-After": "0"}),
