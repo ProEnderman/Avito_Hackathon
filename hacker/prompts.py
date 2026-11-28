@@ -61,6 +61,9 @@ Rules:
   use deep recursion.
 - Check guarantees, not just ranges. If a guarantee is hard to verify exactly, verify it with a correct
   algorithm anyway (e.g. BFS for connectivity).
+- Do NOT reject inputs for which the statement prescribes a special output (contradictory or
+  inconsistent data, "impossible", -1, NO): such inputs are VALID and must be accepted. Check only the
+  constraints stated for the input itself (format, ranges, counts, explicit guarantees).
 """
 
 
@@ -80,6 +83,19 @@ def validator_probe(accepted: list[str]) -> str:
 
 If any of them violates a constraint or guarantee of the statement, fix the validator so that it raises
 AssertionError on it. If all of them are really valid inputs, answer with the same code unchanged.
+Answer with the full code in one ```python block."""
+
+
+def validator_dispute(cases: list[tuple[str, str]]) -> str:
+    shown = "\n---\n".join(f"input:\n{t[:300]}\nyour validator: {err.strip()[-300:]}" for t, err in cases[:5])
+    return f"""Your validator REJECTS these inputs, but the reference solution handles each of them without error:
+{shown}
+
+An input is invalid only if it breaks a constraint or guarantee that the statement states for the INPUT
+(format, ranges, counts, explicit guarantees). Inputs for which the statement prescribes a special output
+(contradictory or inconsistent data, "impossible", -1, NO) are VALID.
+For each input, find the exact sentence of the statement that it violates. If there is such a sentence, keep
+that check and answer with the same code unchanged. Otherwise remove the check so that the input is accepted.
 Answer with the full code in one ```python block."""
 
 

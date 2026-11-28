@@ -180,6 +180,7 @@ class Context:
         self.refound: set[str] = set()
         self.validator_evidence: tuple[str, str] | None = None
         self.validator_repaired = False
+        self.validator_disputed = False
         # Set by the orchestrator once this run has tried (and possibly failed) to get a validator / checker.
         self.validator_settled = False
         self.checker_settled = False
@@ -592,6 +593,47 @@ def maybe_repair_validator(ctx: Context) -> None:
         ctx.log("validator replaced by a faster/sturdier version")
 
 
+def dispute_validator(ctx: Context, wrong: Solution, rejected: list[tuple[str, str]]) -> list[str]:
+    """Once per problem: the validator rejected model tests that the reference handles and that would break
+    `wrong`. An over-strict validator (e.g. one that rejects "contradictory data" the statement answers with
+    -1) silently throws away correct counter-tests, so ask the model to justify each rejection by the
+    statement or drop it. Returns the disputed tests the revised validator accepts."""
+    if ctx.judge.validator is None or STOP.is_set():
+        return []
+    cases = []
+    for test, err in rejected[:8]:
+        if len(cases) >= 3 or ctx.is_rejected(wrong, test):
+            continue
+        if ctx.judge.evaluate(wrong, test, already_valid=True).broken:
+            cases.append((test, err))
+    if not cases:
+        return []
+    with ctx._repair_lock:
+        if ctx.validator_disputed:
+            return []
+        ctx.validator_disputed = True
+    old = ctx.judge.validator.read_text(encoding="utf-8")
+    prompt = (prompts.validator(ctx.p) + f"\n## Your previous validator\n```python\n{old}\n```\n\n"
+              + prompts.validator_dispute(cases))
+    new = ctx.ask_code("validator-dispute", prompt, "validate", lambda p: _validator_basic(ctx, p),
+                       prompts.validator_fix, temperature=0.0)
+    if new is None:
+        return []
+    items = call(new, "validate", {"tests": [t for t, _ in cases]}, budget=60)
+    accepted = [t for (t, _), it in zip(cases, items) if it.error is None]
+    ctx.event("validator_dispute", wrong=wrong.name, disputed=len(cases), accepted=len(accepted))
+    if not accepted:
+        ctx.log(f"validator dispute ({wrong.name}): the model kept its checks")
+        return []
+    ctx.judge.validator = new
+    cached = ctx._asset_cache("validator", prompts.validator(ctx.p))  # later runs reuse the revised one
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(new, cached)
+    ctx.log(f"validator dispute ({wrong.name}): {len(accepted)} rejected input(s) are valid after all, "
+            "validator replaced")
+    return accepted
+
+
 def revalidate_found(ctx: Context) -> None:
     """Records from runs without a validator: validate them now that one exists."""
     if ctx.judge.validator is None:
@@ -959,6 +1001,7 @@ def targeted(ctx: Context, wrong: Solution) -> None:
 
         produced: list[str] = []
         rejected: list[tuple[str, str]] = []
+        all_rejected: dict[str, str] = {}  # over every attempt of this round: candidates for a validator dispute
 
         def check(path: Path) -> str | None:
             items = call(path, "tests", budget=120)
@@ -971,6 +1014,8 @@ def targeted(ctx: Context, wrong: Solution) -> None:
             verdicts = ctx.judge.validate(fresh)
             produced[:] = [t for t, v in zip(fresh, verdicts) if v is None]
             rejected[:] = [(t, v) for t, v in zip(fresh, verdicts) if v and not validator_failed(v)]
+            for t, v in rejected:
+                all_rejected.setdefault(t, v)
             unknown = [(t, v) for t, v in zip(fresh, verdicts) if validator_failed(v)]
             if unknown:
                 ctx.note_validator_failure(*unknown[0])  # type: ignore[arg-type]
@@ -989,6 +1034,10 @@ def targeted(ctx: Context, wrong: Solution) -> None:
                             max_tokens=max(SETTINGS.llm_max_tokens, 4000))
         for t, v in rejected[:3]:
             history.append(f"- INVALID input `{_head(t, 100)}`: {v.strip()[-160:]}")
+        for test in dispute_validator(ctx, wrong, list(all_rejected.items())):
+            o = ctx.try_break(wrong, test, f"targeted-{focus}-r{rnd}-disputed")
+            history.append(f"- the validator was too strict and was fixed; " +
+                           _history_line(len(history) + 1, test, o, True)[2:])
         if path is None:
             history.append(f"- round {rnd} ({focus}): could not produce valid tests")
             ctx.save_history(wrong.name, rnd + 1, history, tried)
