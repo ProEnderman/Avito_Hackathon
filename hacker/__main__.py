@@ -76,7 +76,9 @@ def cmd_check(args) -> None:
     print(f"model-written code: {sandbox_description()}")
     if not args.no_llm:
         try:
-            print(f"LLM {SETTINGS.llm_model} @ {SETTINGS.llm_base_url}: {LLM().ping()!r}")
+            llm = LLM()
+            print(f"LLM {SETTINGS.llm_model} @ {SETTINGS.llm_base_url}: {llm.ping()!r}")
+            print(llm.usage_line())
         except LLMError as exc:
             ok = False
             print(f"LLM not reachable: {exc}")
@@ -102,9 +104,8 @@ def _print_json(ok_data) -> None:
 
 def cmd_submit(args) -> None:
     only, pairs = _set(args.only), _set(args.pairs)
-    if args.include_unconfirmed and not (only or pairs):
-        sys.exit("--include-unconfirmed needs --pairs or --only: check those tests by hand first")
-    records = submit_new(include_unconfirmed=args.include_unconfirmed, dry_run=args.dry_run, force=args.force,
+    records = submit_new(include_unconfirmed=args.include_unconfirmed or SETTINGS.submit_flagged,
+                         dry_run=args.dry_run, force=args.force,
                          only=only, pairs=pairs, retry_failed=True)
     if not records and not args.dry_run:
         print("nothing new to submit")
@@ -112,31 +113,17 @@ def cmd_submit(args) -> None:
         sys.exit(1)
 
 
+def cmd_summary(args) -> None:
+    if not SETTINGS.llm_base_url.startswith("mock:"):
+        from .submit import refresh_official
+        refresh_official(log=lambda m: None)  # mark pairs counted on the server (e.g. hacked by a teammate)
+    print_summary(_problems(args))
+
+
 def cmd_reject(args) -> None:
-    out = SETTINGS.out_dir
+    from .strategies import archive_pair
     for pair in args.pair_names:
-        pid = pair.rsplit("-", 1)[0]
-        moved, head = [], ""
-        for ext in (".txt", ".json"):
-            src = out / pid / f"{pair}{ext}"
-            if src.exists():
-                if ext == ".txt":
-                    head = src.read_text(encoding="utf-8", errors="replace").strip().replace("\n", " | ")[:100]
-                dst = out / pid / "rejected" / f"{pair}-{time.strftime('%Y%m%d-%H%M%S')}{ext}"
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                src.replace(dst)
-                moved.append(dst.name)
-        if head:  # the targeted rounds read this: the model looks for another bug instead
-            hist = out / pid / "history" / f"{pair}.json"
-            try:
-                data = (json.loads(hist.read_text(encoding="utf-8")) if hist.exists()
-                        else {"round": 0, "history": [], "tried": []})
-                data["history"].append(f"- test `{head}` broke it locally but the official judge did NOT accept "
-                                       f"it (invalid input or verdict not reproduced): find a different test")
-                hist.parent.mkdir(parents=True, exist_ok=True)
-                hist.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                pass
+        moved = archive_pair(SETTINGS.out_dir, pair, "rejected by hand")
         print(f"{pair}: {'archived ' + ', '.join(moved) if moved else 'no stored test'}; the next `run` attacks "
               f"it again and never records an archived test again (invalid input? add --fresh-assets)")
 
@@ -216,7 +203,7 @@ def main() -> None:
     cl.set_defaults(fn=lambda a: _print_json(client(*passthrough)))
 
     s = add("summary")
-    s.set_defaults(fn=lambda a: print_summary(_problems(a)))
+    s.set_defaults(fn=cmd_summary)
 
     v = add("verify")
     v.add_argument("pid")

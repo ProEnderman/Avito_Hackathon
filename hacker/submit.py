@@ -109,6 +109,68 @@ def _backoff(count: int) -> float:
     return min(3600.0, 60.0 * 2 ** count)
 
 
+def refresh_official(log=print) -> set[str] | None:
+    """Pairs the official `progress` reports as HACKED (anyone in the team). Updates strategies.OFFICIAL_HACKED.
+    None when progress is unavailable (no token, no network, unknown format): then nothing is skipped."""
+    from .strategies import OFFICIAL_HACKED
+    ok, data = client("progress", timeout=60)
+    results = data.get("results") if ok and isinstance(data, dict) else None
+    if not isinstance(results, dict):
+        return None
+    hacked = {str(pair) for pair, value in results.items() if value == "HACKED"}
+    new = hacked - OFFICIAL_HACKED
+    OFFICIAL_HACKED.update(hacked)
+    if new:
+        log(f"[progress] officially hacked (skipped from now on): {', '.join(sorted(new))}")
+    _detect_failed(data, results, log)
+    return hacked
+
+
+FAILED_AFTER_SECONDS = 300  # a submission older than this, no longer pending and not HACKED has failed
+
+
+def _detect_failed(data: dict, results: dict, log=print) -> None:
+    """Our submitted test for a pair was checked, but the pair is not HACKED: the official judge did not accept
+    it (invalid input or verdict not reproduced). Archive the test and open the pair again."""
+    from .strategies import OFFICIAL_REJECTED, archive_pair
+    pending = set()
+    for x in data.get("pending_submissions") or []:
+        sid = x if isinstance(x, str) else find_submission_id(x)
+        if sid:
+            pending.add(sid)
+    with _exclusive():
+        state = load_state()
+        changed = False
+        for pair, info in state["pairs"].items():
+            if info.get("official_failed"):
+                OFFICIAL_REJECTED.setdefault(pair, set()).add(info.get("sha", ""))
+                continue
+            if pair not in results or results[pair] == "HACKED" or not info.get("submission"):
+                continue
+            if info["submission"] in pending:
+                continue
+            try:
+                age = time.time() - time.mktime(time.strptime(info.get("time", ""), "%Y-%m-%d %H:%M:%S"))
+            except (ValueError, OverflowError):
+                continue
+            if age < FAILED_AFTER_SECONDS:
+                continue
+            info["official_failed"] = True
+            info["official"] = results[pair]
+            changed = True
+            OFFICIAL_REJECTED.setdefault(pair, set()).add(info.get("sha", ""))
+            meta = SETTINGS.out_dir / pair.rsplit("-", 1)[0] / f"{pair}.json"
+            try:
+                stored = json.loads(meta.read_text(encoding="utf-8")).get("sha")
+            except (OSError, ValueError, AttributeError):
+                stored = None
+            moved = archive_pair(SETTINGS.out_dir, pair, "official verdict") if stored == info.get("sha") else []
+            log(f"[progress] the official judge did not accept our test for {pair}"
+                + (" (archived)" if moved else "") + ": the pair is attacked again")
+        if changed:
+            _save_state(state)
+
+
 def find_submission_id(data: object) -> str | None:
     """Locate the submission id in a response of unknown exact shape."""
     if isinstance(data, dict):
@@ -284,7 +346,10 @@ def submit_new(include_unconfirmed: bool = False, dry_run: bool = False, force: 
     with _exclusive():
         state = load_state()
         pending, isolated = [], []
+        from .strategies import OFFICIAL_HACKED
         for it in collect(include_unconfirmed, only, pairs):
+            if not force and it["pair"] in OFFICIAL_HACKED:
+                continue  # already counted for the team: another upload cannot add a point
             if not force and state["pairs"].get(it["pair"], {}).get("sha") == it["sha"]:
                 continue
             if not force and state["too_large"].get(it["pair"]) == it["sha"]:
@@ -365,6 +430,10 @@ class AutoSubmitter(threading.Thread):
         self._stop_event = threading.Event()
 
     def _tick(self) -> None:
+        try:
+            refresh_official()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[progress] error: {exc!r}", flush=True)
         try:
             submit_new(self.include_unconfirmed)
         except Exception as exc:  # noqa: BLE001 - never kill the run because of the network

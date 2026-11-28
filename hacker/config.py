@@ -102,12 +102,26 @@ class Settings:
     llm_concurrency: int = field(default_factory=lambda: _int("LLM_CONCURRENCY", "4"))
     # Stop issuing new LLM requests after this many total tokens in one run (0 = unlimited).
     llm_token_budget: int = field(default_factory=lambda: _int("LLM_TOKEN_BUDGET", "0"))
-    # How long to wait for a paused / not yet active API before giving up for this run (seconds).
-    llm_pause_wait: float = field(default_factory=lambda: _num("LLM_PAUSE_WAIT", "1800"))
+    # How long to wait for a paused / not yet active / rate-limited API before giving up for this run (seconds).
+    llm_pause_wait: float = field(default_factory=lambda: _num("LLM_PAUSE_WAIT", "3600"))
+    # Retry interval after a 429 (no quota left / too many concurrent generations), unless the server sends
+    # Retry-After. Refused requests cost nothing, so retrying often resumes work as soon as quota frees up.
+    llm_retry_429: float = field(default_factory=lambda: _num("LLM_RETRY_429", "5"))
+    # Team limits of the contest API (shown on the team page): tokens per hour and per stage, input and output.
+    # The client paces itself to stay below LLM_LIMIT_MARGIN of the hourly limits and stops at the stage limits.
+    llm_input_per_hour: int = field(default_factory=lambda: _int("LLM_INPUT_PER_HOUR", "100000"))
+    llm_output_per_hour: int = field(default_factory=lambda: _int("LLM_OUTPUT_PER_HOUR", "500000"))
+    llm_input_per_stage: int = field(default_factory=lambda: _int("LLM_INPUT_PER_STAGE", "2000000"))
+    llm_output_per_stage: int = field(default_factory=lambda: _int("LLM_OUTPUT_PER_STAGE", "1000000"))
+    llm_limit_margin: float = field(default_factory=lambda: _num("LLM_LIMIT_MARGIN", "0.9"))
 
     # --- contest client (vendor/client.py, official) ---
     client_py: Path = field(default_factory=lambda: Path(_env("CLIENT_PY", str(ROOT / "vendor" / "client.py"))))
     submit_interval: float = field(default_factory=lambda: _num("SUBMIT_INTERVAL", "60"))
+    # Also auto-submit flagged finds (~ platform risk, u/! uncertain WA, ? unvalidated or flaky). The organizers
+    # confirmed there is no penalty for a failed hack, and a test the judge does not accept reopens the pair.
+    submit_flagged: bool = field(default_factory=lambda: _env("SUBMIT_FLAGGED", "1").strip().lower()
+                                 in ("1", "true", "yes", "on"))
     submit_max_bytes: int = field(default_factory=lambda: _int("SUBMIT_MAX_BYTES", str(14 * 1024 * 1024)))
 
     # --- toolchain ---

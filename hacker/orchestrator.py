@@ -92,10 +92,17 @@ def run_all(problems: list[Problem], run_id: str | None = None, force: bool = Fa
     STOP.clear()
     from .scripts import sandbox_description
     print(f"[run] model-written code: {sandbox_description()}", flush=True)
+    if not SETTINGS.llm_base_url.startswith("mock:"):
+        print(llm.usage_line(), flush=True)
+        if not force:  # pairs a teammate (or an earlier run) already got counted cost nothing more
+            from .submit import refresh_official
+            hacked = refresh_official(log=lambda m: None)
+            print("[progress] " + (f"officially hacked, skipped: {', '.join(sorted(hacked)) or 'none'}"
+                                   if hacked is not None else "unavailable: nothing is skipped"), flush=True)
     submitter = None
     if submit:
         from .submit import AutoSubmitter
-        submitter = AutoSubmitter(SETTINGS.submit_interval)
+        submitter = AutoSubmitter(SETTINGS.submit_interval, include_unconfirmed=SETTINGS.submit_flagged)
         submitter.start()
     t0 = time.monotonic()
     pool = ThreadPoolExecutor(max_workers=SETTINGS.problem_workers)
@@ -142,10 +149,12 @@ def run_all(problems: list[Problem], run_id: str | None = None, force: bool = Fa
 
 
 def summary(problems: list[Problem]) -> dict[str, dict[str, str]]:
+    from .strategies import OFFICIAL_HACKED
     table: dict[str, dict[str, str]] = {}
     for p in problems:
         found = load_found(SETTINGS.out_dir, p.id)
-        table[p.id] = {w.name: (f"{found[w.name].verdict}{found[w.name].flag()}" if w.name in found else "-")
+        table[p.id] = {w.name: (f"{found[w.name].verdict}{found[w.name].flag()}" if w.name in found
+                                else "H" if w.name in OFFICIAL_HACKED else "-")
                        for w in p.wrongs}
     return table
 
@@ -153,11 +162,16 @@ def summary(problems: list[Problem]) -> dict[str, dict[str, str]]:
 def print_summary(problems: list[Problem]) -> None:
     table = summary(problems)
     cells = [v for r in table.values() for v in r.values()]
-    solid = sum(1 for v in cells if v != "-" and v[-1:].isupper())
+    solid = sum(1 for v in cells if v not in ("-", "H") and v[-1:].isupper())
+    team = sum(1 for v in cells if v == "H")
     width = max((len(r) for r in table.values()), default=5)
     print("\nproblem | " + " | ".join(f"#{k:<4}" for k in range(1, width + 1)))
     for pid, row in table.items():
         print(f"{pid:>7} | " + " | ".join(f"{v:<5}" for v in row.values()))
-    print(f"broken: {solid}/{len(cells)} solid (auto-submitted) — tests in {SETTINGS.out_dir}")
+    print(f"broken: {solid}/{len(cells)} solid" + (f", {team} hacked by the team elsewhere (H)"
+                                                                       if team else "")
+          + f" — tests in {SETTINGS.out_dir}")
     print("flags: ? unvalidated/not reproducible, ~ platform-dependent (check on x86-64 Linux), "
-          "! model says the output is acceptable, u answer uniqueness unknown")
+          "! model says the output is acceptable, u answer uniqueness unknown, H counted on the server (teammate); "
+          + ("flagged finds are auto-submitted too (no penalty for a failed hack)" if SETTINGS.submit_flagged
+             else "only solid finds are auto-submitted (SUBMIT_FLAGGED=0)"))

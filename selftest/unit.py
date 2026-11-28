@@ -30,6 +30,7 @@ from hacker.strategies import Found, _answer_mutants, _input_mutants  # noqa: E4
 
 TMP = Path(tempfile.mkdtemp(prefix="hacker-unit-"))
 SETTINGS.build_dir = TMP / "build"
+SETTINGS.runs_dir = TMP / "runs"  # the LLM client counts earlier runs' usage: never the real logs here
 TESTS = []
 
 
@@ -305,6 +306,42 @@ def submission_packaging():
     assert submit.about_test({"error": {"code": "HTTP_ERROR", "http_status": 400}})
 
 
+@test
+def official_progress_skip():
+    from hacker import submit, strategies
+    fake = {"pending_submissions": [], "results": {"1-1": "HACKED", "1-2": [], "2-4": "HACKED"}}
+    orig = submit.client
+    submit.client = lambda *a, **k: (True, fake)
+    try:
+        eq(submit.refresh_official(log=lambda m: None), {"1-1", "2-4"}, "HACKED pairs")
+        assert {"1-1", "2-4"} <= strategies.OFFICIAL_HACKED and "1-2" not in strategies.OFFICIAL_HACKED
+        submit.client = lambda *a, **k: (False, {"error": {"code": "CONNECTION_ERROR"}})
+        eq(submit.refresh_official(log=lambda m: None), None, "progress unavailable")
+        # a submitted test that was checked but did not hack the pair: archived, the pair is open again
+        import hashlib
+        SETTINGS.out_dir = TMP / "out-official"
+        d = SETTINGS.out_dir / "u3"
+        d.mkdir(parents=True)
+        raw = b"3\n1 2 3\n"
+        sha = hashlib.sha1(raw).hexdigest()
+        (d / "u3-1.txt").write_bytes(raw)
+        (d / "u3-1.json").write_text(json.dumps({"problem": "u3", "wrong": "u3-1", "verdict": "WA", "sha": sha}))
+        old_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 900))
+        submit._save_state({"pairs": {"u3-1": {"sha": sha, "submission": "sub_x1", "time": old_time}},
+                            "submissions": [], "failures": {}, "too_large": {}, "status": {}})
+        fake2 = {"pending_submissions": [], "results": {"u3-1": [], "u3-2": "HACKED"}}
+        submit.client = lambda *a, **k: (True, fake2)
+        eq(submit.refresh_official(log=lambda m: None), {"u3-2"}, "hacked pairs")
+        assert not (d / "u3-1.txt").exists() and list((d / "rejected").glob("u3-1-*.txt")), "test archived"
+        assert sha in strategies.OFFICIAL_REJECTED.get("u3-1", set()), "pair open again"
+        assert submit.load_state()["pairs"]["u3-1"]["official_failed"] is True
+        assert strategies.official_wa_mismatch(d), "a rejected WA asks for a checker on this problem"
+    finally:
+        submit.client = orig
+        strategies.OFFICIAL_HACKED.clear()
+        strategies.OFFICIAL_REJECTED.clear()
+
+
 # ----------------------------------------------------------------------------- LLM client vs a fake API
 
 class _FakeAPI:
@@ -390,6 +427,44 @@ def llm_client_errors():
         raise AssertionError("a disabled client must refuse")
     except LLMUnavailable:
         pass
+
+
+@test
+def llm_hourly_limits():
+    api = _FakeAPI()
+    old = SETTINGS.llm_input_per_hour, SETTINGS.llm_limit_margin
+    SETTINGS.llm_input_per_hour, SETTINGS.llm_limit_margin = 3000, 0.9
+    try:
+        api.plan, api.requests = [("ok", "x", 1000, 10)] * 4, 0
+        llm = LLM()
+        llm.window_seconds = 2.0  # instead of an hour
+        t0 = time.monotonic()
+        for _ in range(4):  # 3 x 1000 input tokens fit under 2700 only if the oldest has left the window
+            llm.chat([{"role": "user", "content": "hi"}], kind="t", max_tokens=10)
+        assert time.monotonic() - t0 >= 1.0, "the 4th call must wait for the hourly window"
+        eq((api.requests, llm.disabled), (4, None), "paced, not failed")
+    finally:
+        SETTINGS.llm_input_per_hour, SETTINGS.llm_limit_margin = old
+    llm, reply, err = api.run([("status", 429, {"detail": "Token limit exceeded for this hour"}, {"Retry-After": "1"}),
+                               ("ok", "after the hourly limit")])
+    eq((reply, llm.disabled), ("after the hourly limit", None), "429 hourly limit: wait and retry")
+    old_retry = SETTINGS.llm_retry_429
+    SETTINGS.llm_retry_429 = 0.3
+    try:
+        t0 = time.monotonic()
+        llm, reply, err = api.run([("status", 429, {"error": {"code": "insufficient_quota"}}, {}),
+                                   ("ok", "quota is back")])
+        eq((reply, llm.disabled), ("quota is back", None), "429 without Retry-After")
+        assert time.monotonic() - t0 < 5, "retried after LLM_RETRY_429, not after a minute"
+    finally:
+        SETTINGS.llm_retry_429 = old_retry
+    old_stage = SETTINGS.llm_output_per_stage
+    SETTINGS.llm_output_per_stage = 1000
+    try:
+        llm, reply, err = api.run([("ok", "never sent")], max_tokens=2000)
+        assert isinstance(err, LLMUnavailable) and llm.disabled and "stage" in llm.disabled, err
+    finally:
+        SETTINGS.llm_output_per_stage = old_stage
 
 
 @test

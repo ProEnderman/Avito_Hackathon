@@ -15,6 +15,7 @@ LLM_BASE_URL=mock:<dir> replays canned answers from <dir>/[<tag>/]<kind>.md (pip
 """
 from __future__ import annotations
 
+import collections
 import http.client
 import itertools
 import json
@@ -56,9 +57,10 @@ class Reply(str):
         return self.finish_reason == "length"
 
 
-_QUOTA_HINTS = ("insufficient", "exhausted", "quota", "budget", "balance", "credit")
+_QUOTA_HINTS = ("insufficient", "exhausted", "quota", "budget", "balance", "credit", "limit", "лимит", "квот")
 _PAUSE_HINTS = ("paused", "suspended", "not active", "inactive", "stage", "closed", "not started")
-_RATE_HINTS = ("rate", "per minute", "per second", "retry", "too many", "concurren", "slow down")
+_WINDOW_HINTS = ("hour", "час", "minute", "минут", "rate", "retry", "too many", "concurren", "slow down",
+                 "try again", "попробуйте")
 
 
 def _retry_after(headers) -> float | None:
@@ -69,8 +71,14 @@ def _retry_after(headers) -> float | None:
         return None
 
 
+def estimate_prompt_tokens(messages: list[dict]) -> int:
+    """Conservative: the contest model averages ~3.1 characters per prompt token (2.7 at worst) in our logs."""
+    return int(sum(len(str(m.get("content") or "")) for m in messages) / 2.5) + 20
+
+
 class LLM:
-    backoff_scale = 1.0  # multiplies every retry sleep (tests set it to ~0)
+    backoff_scale = 1.0     # multiplies every retry sleep (tests set it to ~0)
+    window_seconds = 3600.0  # the API's hourly limits (tests shorten it)
 
     def __init__(self, log_dir: Path | None = None):
         self.log_dir = log_dir
@@ -82,11 +90,44 @@ class LLM:
         self.prompt_tokens = 0
         self.completion_tokens = 0
         self.charged_estimate = 0     # tokens of failed requests that may have been charged anyway
-        self._inflight = 0            # reserved estimate of requests being processed right now
         self.disabled: str | None = None
         self.paused_until = 0.0
         self._pause_started = 0.0
-        self._quota_since = 0.0
+        # Usage accounting against the API's limits: finished requests of the last hour (wall-clock time,
+        # input, output), reservations of requests in flight, and the stage totals (all runs on this machine).
+        self._window: collections.deque = collections.deque()
+        self._res_in = 0
+        self._res_out = 0
+        self.stage_in = 0
+        self.stage_out = 0
+        self._limit_note = 0.0
+        if not SETTINGS.llm_base_url.startswith("mock:"):
+            self._seed_usage()
+
+    def _seed_usage(self) -> None:
+        """Earlier runs count too: read their per-call logs (runs/*/llm/*.json) for the hour and stage totals."""
+        now = time.time()
+        recent = []
+        for f in Path(SETTINGS.runs_dir).glob("*/llm/*.json"):
+            try:
+                usage = json.loads(f.read_text(encoding="utf-8")).get("usage") or {}
+                t_in, t_out = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+                mtime = f.stat().st_mtime
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+            self.stage_in += t_in
+            self.stage_out += t_out
+            if mtime > now - self.window_seconds and (t_in or t_out):
+                recent.append((mtime, t_in, t_out))
+        self._window.extend(sorted(recent))
+
+    def usage_line(self) -> str:
+        with self._lock:
+            h_in, h_out = self._hour_usage(time.time())
+        return (f"[llm] tokens used this stage (logs on this machine): input {self.stage_in:,}/"
+                f"{SETTINGS.llm_input_per_stage:,}, output {self.stage_out:,}/{SETTINGS.llm_output_per_stage:,}; "
+                f"last hour: input {h_in:,}/{SETTINGS.llm_input_per_hour:,}, "
+                f"output {h_out:,}/{SETTINGS.llm_output_per_hour:,}")
 
     @property
     def total_tokens(self) -> int:
@@ -103,17 +144,19 @@ class LLM:
     ) -> Reply:
         temperature = SETTINGS.llm_temperature if temperature is None else temperature
         max_tokens = max_tokens or SETTINGS.llm_max_tokens
-        est = sum(len(str(m.get("content") or "")) for m in messages) // 3 + max_tokens
+        est_in = estimate_prompt_tokens(messages)
         start = time.monotonic()
         try:
             if SETTINGS.llm_base_url.startswith("mock:"):
                 with self._sem:
-                    self._admit(0)
+                    with self._lock:
+                        if self.disabled:
+                            raise LLMUnavailable(self.disabled)
                     reply = Reply.make(self._mock(kind, tag), "stop")
                     with self._lock:
                         self.calls += 1
             else:
-                reply = self._remote(messages, temperature, max_tokens, est)
+                reply = self._remote(messages, temperature, max_tokens, est_in)
         except Exception as exc:  # noqa: BLE001 - every client-side failure becomes an LLMError
             with self._lock:
                 self.failed_calls += 1
@@ -137,22 +180,74 @@ class LLM:
     def stats(self) -> dict:
         return {"llm_calls": self.calls, "llm_failed_calls": self.failed_calls,
                 "prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
-                "charged_estimate": self.charged_estimate, "disabled": self.disabled}
+                "charged_estimate": self.charged_estimate, "stage_input_used": self.stage_in,
+                "stage_output_used": self.stage_out, "disabled": self.disabled}
 
     # ---------------------------------------------------------------- internal
-    def _admit(self, est: int) -> None:
-        """Refuse the call if the run is stopped or would exceed the token budget; reserve `est` otherwise."""
+    def _hour_usage(self, now: float) -> tuple[int, int]:  # caller holds self._lock
+        while self._window and self._window[0][0] <= now - self.window_seconds:
+            self._window.popleft()
+        return sum(e[1] for e in self._window), sum(e[2] for e in self._window)
+
+    def _admit(self, est_in: int, est_out: int) -> float:
+        """Reserve the request (returns 0), or return how long to wait for the hourly limits. Raises when the
+        run is stopped, or the stage limits / LLM_TOKEN_BUDGET would be exceeded."""
         with self._lock:
             if self.disabled:
                 raise LLMUnavailable(self.disabled)
+            est = est_in + est_out
+            inflight = self._res_in + self._res_out
             budget = SETTINGS.llm_token_budget
-            if budget and self.total_tokens + self.charged_estimate + self._inflight + est > budget:
-                if self._inflight == 0:
+            if budget and self.total_tokens + self.charged_estimate + inflight + est > budget:
+                if inflight == 0:
                     self.disabled = (f"token budget exhausted ({self.total_tokens}+{self.charged_estimate} used, "
                                      f"next request ~{est}, LLM_TOKEN_BUDGET={budget})")
                     print(f"[llm] STOP: {self.disabled}", flush=True)
                 raise LLMUnavailable(f"token budget: request of ~{est} tokens does not fit")
-            self._inflight += est
+            if (self.stage_in + self._res_in + est_in > SETTINGS.llm_input_per_stage * 0.98
+                    or self.stage_out + self._res_out + est_out > SETTINGS.llm_output_per_stage * 0.98):
+                if inflight == 0:
+                    self.disabled = (f"stage token limit reached (input {self.stage_in:,}/"
+                                     f"{SETTINGS.llm_input_per_stage:,}, output {self.stage_out:,}/"
+                                     f"{SETTINGS.llm_output_per_stage:,})")
+                    print(f"[llm] STOP: {self.disabled}", flush=True)
+                raise LLMUnavailable("stage token limit: the request does not fit")
+            now = time.time()
+            h_in, h_out = self._hour_usage(now)
+            lim_in = SETTINGS.llm_input_per_hour * SETTINGS.llm_limit_margin
+            lim_out = SETTINGS.llm_output_per_hour * SETTINGS.llm_limit_margin
+            over_in = h_in + self._res_in + est_in - lim_in
+            over_out = h_out + self._res_out + est_out - lim_out
+            if (over_in > 0 or over_out > 0) and (self._window or inflight):
+                freed_in = freed_out = 0
+                for t, t_in, t_out in self._window:  # oldest first: when has enough of the hour expired?
+                    freed_in += t_in
+                    freed_out += t_out
+                    if freed_in >= over_in and freed_out >= over_out:
+                        return max(1.0, t + self.window_seconds - now)
+                return 30.0  # requests in flight must finish first
+            self._res_in += est_in
+            self._res_out += est_out
+            return 0.0
+
+    def _release(self, est_in: int, est_out: int, used: tuple[int, int] | None) -> None:
+        with self._lock:
+            self._res_in -= est_in
+            self._res_out -= est_out
+            if used is not None:
+                self._window.append((time.time(), used[0], used[1]))
+                self.stage_in += used[0]
+                self.stage_out += used[1]
+
+    def _note_limit(self, wait: float) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if now - self._limit_note < 60:
+                return
+            self._limit_note = now
+            h_in, h_out = self._hour_usage(time.time())
+        print(f"[llm] pacing to the hourly token limits: waiting ~{wait:.0f}s (last hour: input {h_in:,}/"
+              f"{SETTINGS.llm_input_per_hour:,}, output {h_out:,}/{SETTINGS.llm_output_per_hour:,})", flush=True)
 
     def _disable(self, reason: str) -> LLMUnavailable:
         with self._lock:
@@ -179,8 +274,8 @@ class LLM:
             now = time.monotonic()
             if not self._pause_started:
                 self._pause_started = now
-                print(f"[llm] API paused/inactive, waiting and probing (up to {SETTINGS.llm_pause_wait:.0f}s): "
-                      f"{why[:200]}", flush=True)
+                print(f"[llm] the API refuses requests for now (pause or rate/token limit); waiting and retrying "
+                      f"for up to {SETTINGS.llm_pause_wait:.0f}s: {why[:200]}", flush=True)
             self.paused_until = max(self.paused_until, now + seconds)
 
     def _on_success(self) -> None:
@@ -188,41 +283,53 @@ class LLM:
             if self._pause_started:
                 print("[llm] API is available again", flush=True)
             self._pause_started = 0.0
-            self._quota_since = 0.0
 
-    def _remote(self, messages, temperature, max_tokens, est) -> Reply:
+    def _remote(self, messages, temperature, max_tokens, est_in) -> Reply:
         if not SETTINGS.llm_base_url:
             raise self._disable("LLM_BASE_URL is not set (see .env.example)")
         if not SETTINGS.llm_api_key:
             raise self._disable("no API key: set HACK_TOKEN (or LLM_API_KEY) in .env")
         url = SETTINGS.llm_base_url.rstrip("/") + "/chat/completions"
+        # Plain UTF-8, not \uXXXX escapes: Cyrillic statements would otherwise triple the request size (and any
+        # size-based quota reservation on the server side).
         body = json.dumps({
             "model": SETTINGS.llm_model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": False,
-        }).encode()
-        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {SETTINGS.llm_api_key}"}
+        }, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json; charset=utf-8",
+                   "Authorization": f"Bearer {SETTINGS.llm_api_key}"}
         last, charged, attempt = "?", 0, 0
+        est_out = max_tokens
         while attempt < 6:
             self._wait_if_paused()  # outside the concurrency slot
+            wait = 0.0
             with self._sem:
-                self._admit(est)
-                try:
-                    kind, info = self._post(url, body, headers)
-                    if kind == "ok":
-                        usage = info.usage
-                        with self._lock:
-                            self.calls += 1
+                wait = self._admit(est_in, est_out)
+                if not wait:
+                    used = None
+                    try:
+                        kind, info = self._post(url, body, headers)
+                        if kind == "ok":
+                            usage = info.usage
                             if usage.get("prompt_tokens") is None and usage.get("completion_tokens") is None:
-                                self.prompt_tokens += est  # unknown usage: assume the reservation was charged
+                                used = (est_in, est_out)  # unknown usage: assume the reservation was charged
                             else:
-                                self.prompt_tokens += int(usage.get("prompt_tokens") or 0)
-                                self.completion_tokens += int(usage.get("completion_tokens") or 0)
-                finally:
-                    with self._lock:
-                        self._inflight -= est
+                                used = (int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
+                            with self._lock:
+                                self.calls += 1
+                                self.prompt_tokens += used[0]
+                                self.completion_tokens += used[1]
+                        elif info.get("charged"):
+                            used = (est_in, est_out)  # usage unknown: the reservation may stay charged
+                    finally:
+                        self._release(est_in, est_out, used)
+            if wait:  # the hourly limits are spent: wait outside the slot, no attempt is used up
+                self._note_limit(wait)
+                time.sleep(min(wait, 30.0))
+                continue
             if kind == "ok":
                 self._on_success()
                 return info
@@ -232,18 +339,15 @@ class LLM:
             if kind == "error":
                 raise LLMError(last)
             if kind == "pause":
-                self._pause(last, info.get("retry_after") or 60.0)
+                retry_after = info.get("retry_after")
+                if retry_after is None:  # no quota / concurrency limit: retry soon; a paused API: once a minute
+                    retry_after = SETTINGS.llm_retry_429 if info.get("code") in (429, 200) else 60.0
+                self._pause(last, retry_after)
                 continue  # waiting for the API does not use up attempts
-            if kind == "quota":
-                with self._lock:
-                    self._quota_since = self._quota_since or time.monotonic()
-                    persisting = time.monotonic() - self._quota_since
-                if persisting > 600:
-                    raise self._disable(f"quota errors for {persisting:.0f}s ({last})")
             if info.get("charged"):
                 charged += 1
                 with self._lock:
-                    self.charged_estimate += est
+                    self.charged_estimate += est_in + est_out
                 if charged >= 2:  # each such failure may have burnt a reservation: do not keep paying
                     raise LLMError(f"LLM request failed twice after reaching the server: {last}")
             attempt += 1
@@ -292,19 +396,21 @@ class LLM:
     @staticmethod
     def _classify(code: int, text: str, retry_after: float | None) -> tuple[str, Any]:
         low = text.lower()
-        info = {"msg": f"HTTP {code}: {text}", "charged": False, "retry_after": retry_after}
+        info = {"msg": f"HTTP {code}: {text}", "charged": False, "retry_after": retry_after, "code": code}
         if code == 401:
             return "fatal", info
-        if code in (403, 423, 503, 200) and any(h in low for h in _PAUSE_HINTS):
+        if code in (403, 423, 429, 503, 200) and any(h in low for h in _PAUSE_HINTS):
+            return "pause", info
+        # Rate and token limits (per minute / per hour): wait and retry, never give up the run because of them.
+        if code == 429 or (code in (402, 403, 200) and any(h in low for h in _WINDOW_HINTS)):
             return "pause", info
         if code in (402, 403):
             return "fatal", info
-        if code in (429, 200) and any(h in low for h in _QUOTA_HINTS) and retry_after is None \
-                and not any(h in low for h in _RATE_HINTS):
-            return "quota", info
+        if code == 200 and any(h in low for h in _QUOTA_HINTS):
+            return "pause", info  # quota-like error body: wait; LLM_PAUSE_WAIT bounds the waiting
         if code == 400 and ("context" in low or "too long" in low or "maximum" in low):
             return "error", dict(info, msg=f"prompt too long: {info['msg']}")
-        if code in (408, 409, 425, 429, 503):
+        if code in (408, 409, 425, 503):
             return "retry", info  # rejected before processing: free to retry
         if code in (500, 502, 504, 200):
             return "retry", dict(info, charged=True)  # may have been processed: counts as a charged failure

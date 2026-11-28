@@ -231,11 +231,9 @@ PY_HINT = ("The wrong solution is Python: the default recursion limit is about 1
 
 def _diff(p: Problem, wrong: Solution) -> str:
     """When the wrong solution is a near-copy of the reference, the diff pinpoints the candidate bugs."""
-    if wrong.lang != p.correct.lang:
+    if _similarity(p, wrong) < 0.5:
         return ""
     a, b = p.correct.source, wrong.source
-    if difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() < 0.5:
-        return ""
     d = "\n".join(difflib.unified_diff(a.splitlines(), b.splitlines(), "correct", "wrong", n=3, lineterm=""))
     if not d:
         return ""
@@ -244,6 +242,20 @@ def _diff(p: Problem, wrong: Solution) -> str:
     return (f"## Where the WRONG solution differs from the reference (unified diff)\n```diff\n{d}\n```\n"
             "Each hunk is a candidate bug: for each hunk, state the input property under which the two "
             "versions behave differently, and aim a test at it.\n")
+
+
+def _similarity(p: Problem, wrong: Solution) -> float:
+    if wrong.lang != p.correct.lang:
+        return 0.0
+    return difflib.SequenceMatcher(None, p.correct.source, wrong.source, autojunk=False).ratio()
+
+
+def _reference(p: Problem, wrong: Solution) -> str:
+    """Input tokens are scarce: for a near-copy the diff below already determines the reference."""
+    if _similarity(p, wrong) >= 0.9:
+        return ("## Reference (correct) solution\nIt is the WRONG solution below with the diff shown after it "
+                "reverted.\n")
+    return _code("Reference (correct) solution", p.correct)
 
 
 def _verdict_note(wa_ok: bool) -> str:
@@ -257,17 +269,17 @@ def targeted(p: Problem, wrong: Solution, focus: str, tle_limit: float, history:
     hist = f"\n## Previous attempts on this wrong solution\n{history}\n" if history else ""
     return f"""{_statement(p)}
 {_limits(p, tle_limit)}
-{_code("Reference (correct) solution", p.correct)}
+{_reference(p, wrong)}
 {_code("WRONG solution — it fails on at least one valid test", wrong)}
 {_diff(p, wrong)}{hist}
 ## Task
 {FOCUS[focus]}
 {PY_HINT if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}
-First, briefly list concrete suspicious places in the WRONG solution (one line each).
-Then write a Python 3 function `tests() -> list[str]` returning 3 to 10 concrete VALID inputs, each one
-aimed at one of your hypotheses (put a comment above it). Build large inputs programmatically.
-Every input must satisfy all constraints of the statement exactly. Do not repeat inputs listed in the
-previous attempts.
+First, list at most 5 concrete suspicious places in the WRONG solution, one short line each, no long
+explanations. Then write a Python 3 function `tests() -> list[str]` returning 5 to 15 concrete VALID inputs,
+each one aimed at one of your hypotheses (a short comment above it). Build large inputs with loops, never
+write long literal data. Every input must satisfy all constraints of the statement exactly. Do not repeat
+inputs listed in the previous attempts. Keep the whole answer short.
 """
 
 
@@ -275,7 +287,7 @@ def targeted_generator(p: Problem, wrong: Solution, tle_limit: float, history: s
     hist = f"\n## Previous attempts on this wrong solution\n{history}\n" if history else ""
     return f"""{_statement(p)}
 {_limits(p, tle_limit)}
-{_code("Reference (correct) solution", p.correct)}
+{_reference(p, wrong)}
 {_code("WRONG solution — it fails on at least one valid test", wrong)}
 {_diff(p, wrong)}{hist}
 ## Task

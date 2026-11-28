@@ -25,6 +25,10 @@ from .problem import Problem, Solution
 from .scripts import ScriptError, call, write_module
 
 STOP = threading.Event()  # set on Ctrl+C: every loop stops at its next check
+# Pairs the official `progress` reports as HACKED (by this system or by a teammate): nothing left to do there.
+OFFICIAL_HACKED: set[str] = set()
+# Our submitted tests the official judge did NOT accept (pair -> sha1 of the test): such a pair is open again.
+OFFICIAL_REJECTED: dict[str, set[str]] = {}
 
 
 class HelperInfraError(Exception):
@@ -126,6 +130,45 @@ def load_rejected(out_dir: Path, pid: str) -> dict[str, set[str]]:
     return rejected
 
 
+def archive_pair(out_dir: Path, pair: str, note: str) -> list[str]:
+    """Move the stored test of `pair` to out/<pid>/rejected/ (never used again for this pair) and tell the
+    targeted rounds about it. Returns the archived file names."""
+    pid = pair.rsplit("-", 1)[0]
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    moved, head = [], ""
+    for ext in (".txt", ".json"):
+        src = out_dir / pid / f"{pair}{ext}"
+        if src.exists():
+            if ext == ".txt":
+                head = _head(src.read_text(encoding="utf-8", errors="replace"), 100)
+            dst = out_dir / pid / "rejected" / f"{pair}-{stamp}{ext}"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            src.replace(dst)
+            moved.append(dst.name)
+    if head:
+        hist = out_dir / pid / "history" / f"{pair}.json"
+        try:
+            data = (json.loads(hist.read_text(encoding="utf-8")) if hist.exists()
+                    else {"round": 0, "history": [], "tried": []})
+            data["history"].append(f"- test `{head}` broke it locally but the official judge did NOT accept it "
+                                   f"({note}): find a different test")
+            atomic_write(hist, json.dumps(data, ensure_ascii=False, indent=1))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    return moved
+
+
+def official_wa_mismatch(pdir: Path) -> bool:
+    """A local WA of this problem was not accepted by the official judge: exact comparison is not reliable here."""
+    for meta in (pdir / "rejected").glob("*.json"):
+        try:
+            if json.loads(meta.read_text(encoding="utf-8")).get("verdict") == "WA":
+                return True
+        except (OSError, ValueError, AttributeError):
+            pass
+    return False
+
+
 class Context:
     def __init__(self, problem: Problem, judge: Judge, llm: LLM, work: Path, out: Path,
                  force: bool = False, fresh_assets: bool = False):
@@ -166,7 +209,11 @@ class Context:
         print(f"[{time.strftime('%H:%M:%S')}] [{self.p.id}] {msg}", flush=True)
 
     def _done(self, name: str) -> bool:  # caller holds self._lock
+        if name in OFFICIAL_HACKED and not self.redo:
+            return True
         f = self.found.get(name)
+        if f is not None and f.sha in OFFICIAL_REJECTED.get(name, ()):
+            return False  # the official judge did not accept this record's test: search on
         if f is None or not f.reproducible:
             return False
         if self.redo and f.found_at < self.started and name not in self.refound:
@@ -190,8 +237,9 @@ class Context:
             return [w for w in self.p.wrongs if w.name in self.judge.wrong_cmds and not self._done(w.name)]
 
     def is_rejected(self, wrong: Solution, test: str) -> bool:
-        """The official judge did not accept this very test for this pair (`reject` command)."""
-        return bool(self.rejected.get(wrong.name)) and sha1(test) in self.rejected[wrong.name]
+        """The official judge did not accept this very test for this pair (`reject` or the progress check)."""
+        h = sha1(test)
+        return h in self.rejected.get(wrong.name, ()) or h in OFFICIAL_REJECTED.get(wrong.name, ())
 
     def record(self, wrong: Solution, test: str, outcome: Outcome, strategy: str, trusted: bool = False) -> bool:
         uncertain = ((self.wa_doubt or "it is unknown whether the answer is unique and there is no checker")
@@ -208,6 +256,8 @@ class Context:
             return False
         with self._lock:
             prev = self.found.get(wrong.name)
+            if prev is not None and prev.sha in OFFICIAL_REJECTED.get(wrong.name, ()):
+                prev = None  # an officially rejected record must not block a new candidate
             # --force: re-broken as reliably as the stored record (size does not matter here)
             if cand.reproducible and (prev is None or cand.rank()[:3] >= prev.rank()[:3]):
                 self.refound.add(wrong.name)
@@ -287,6 +337,7 @@ class Context:
         temperature: float | None = None,
         cache: bool = False,
         cache_check: Callable[[Path], str | None] | None = None,
+        max_tokens: int | None = None,
     ) -> Path | None:
         """Ask Qwen for code defining `required`; run `check` on it; feed errors back up to N times.
         With cache=True a verified module is stored in out/<pid>/assets and reused by later runs."""
@@ -300,8 +351,10 @@ class Context:
                 self.event("asset_cached", kind=kind, path=str(cached))
                 return cached
             self.event("asset_cache_stale", kind=kind, error=err[:300])
-        base = prompts.msgs(prompt)
-        last: list[dict] = []  # only the latest exchange is re-sent: bounded prompts
+        # Input tokens are the scarce resource (hourly limit): a retry re-sends the prompt plus a short feedback
+        # section, never the previous answer (the model writes the code again: output, not input). Only a probe
+        # question ("are these inputs really valid?") shows the previous code, because the answer may be "unchanged".
+        feedback = ""
         fallback: Path | None = None  # passed every mandatory check; only a probe question was left open
 
         def keep_fallback() -> Path | None:
@@ -317,7 +370,8 @@ class Context:
             if STOP.is_set():
                 return keep_fallback()
             try:
-                text = self.llm.chat(base + last, kind=kind, tag=self.p.id, temperature=temperature)
+                text = self.llm.chat(prompts.msgs(prompt + feedback), kind=kind, tag=self.p.id,
+                                     temperature=temperature, max_tokens=max_tokens)
             except LLMError as exc:
                 self.event("llm_error", kind=kind, error=str(exc)[:500])
                 self.log(f"LLM error ({kind}): {exc}")
@@ -325,9 +379,12 @@ class Context:
             code = extract_python(text, required)
             if code is None and getattr(text, "truncated", False):
                 err = "answer cut off at max_tokens"
-                reply = "[the answer was cut off at the length limit]"
-                ask = ("Your answer was cut off at the length limit. Answer again with ONLY the complete "
-                       f"```python block defining `{required}`, no explanations, and keep the code compact.")
+                # Keep the reasoning before the code (e.g. the hypotheses): the retry should build on it.
+                prose = str(text).split("```", 1)[0].strip()[:1500]
+                feedback = ("\n\n## Your previous answer was cut off at the length limit\n"
+                            + (f"Its reasoning, build on it:\n{prose}\n\n" if prose else "")
+                            + f"Answer again with ONLY the complete ```python block defining `{required}`, no "
+                              "explanations, compact code (build large inputs with loops).\n")
             else:
                 if code is None:
                     err = f"no ```python block defining `{required}(...)` found in your answer"
@@ -349,10 +406,13 @@ class Context:
                         return path
                     if isinstance(err, SoftError):
                         fallback = path
-                reply = f"```python\n{code}\n```" if code else str(text)[-3000:]
-                ask = fix(_cap(err))
+                ask = fix(_cap(err, 2500))
+                if isinstance(err, SoftError) and code:
+                    feedback = f"\n\n## Your previous answer\n```python\n{code}\n```\n\n{ask}\n"
+                else:
+                    feedback = (f"\n\n## Your previous answer was rejected (it is not shown again)\n{ask}\n"
+                                "Write the complete corrected code again.\n")
             self.event("asset_retry", kind=kind, attempt=attempt, error=err[:1500])
-            last = [{"role": "assistant", "content": reply}, {"role": "user", "content": ask}]
         if fallback is not None:
             return keep_fallback()
         self.event("asset_failed", kind=kind)
@@ -577,6 +637,8 @@ def answer_uniqueness(ctx: Context) -> tuple[bool | None, str]:
                 and not tokens_equal(out, ctx.judge.expected(inp).stdout, ctx.judge.float_output)]
     if mismatch:
         return False, f"reference differs from samples {mismatch}"
+    if official_wa_mismatch(ctx.pdir):
+        return False, "the official judge did not accept a local WA on this problem: outputs need a checker"
     phrase = _multi_answer_phrase(ctx.p.statement)
     if phrase:
         return False, f"statement: {phrase!r}"
@@ -923,7 +985,8 @@ def targeted(ctx: Context, wrong: Solution) -> None:
 
         path = ctx.ask_code(f"tests-{wrong.name}-r{rnd}-{focus}",
                             prompts.targeted(ctx.p, wrong, focus, ctx.judge.wrong_limit, hist, wa_ok),
-                            "tests", check, prompts.tests_fix, temperature=temp)
+                            "tests", check, prompts.tests_fix, temperature=temp,
+                            max_tokens=max(SETTINGS.llm_max_tokens, 4000))
         for t, v in rejected[:3]:
             history.append(f"- INVALID input `{_head(t, 100)}`: {v.strip()[-160:]}")
         if path is None:
