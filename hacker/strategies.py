@@ -563,8 +563,8 @@ class Context:
                     "time_limit": self.p.time_limit, "strategy": strategy, "sha": sha1(test),
                     "time": time.strftime("%Y-%m-%d %H:%M:%S")}
             path.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
-        self.event("slow_test", wrong=wrong.name, cpu=round(cpu, 3), cpu_loaded=round(o.cpu, 3), size=size,
-                   strategy=strategy)
+        self.event("slow_test", wrong=wrong.name, sha=meta["sha"], cpu=round(cpu, 3),
+                   cpu_loaded=round(o.cpu, 3), reference_cpu=round(ref.cpu, 3), size=size, strategy=strategy)
 
     def slow_candidate(self, wrong: Solution) -> None:
         """Check a kept slow test against the current validator, measure it alone if it was only measured under
@@ -604,8 +604,8 @@ class Context:
                     meta.update(cpu=round(alone, 3), cpu_alone=round(alone, 3), cpu_loaded=round(seen, 3))
                     path.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=1),
                                                          encoding="utf-8")
-                    self.event("slow_test_remeasured", wrong=wrong.name, cpu=round(alone, 3),
-                               cpu_loaded=round(seen, 3))
+                    self.event("slow_test_remeasured", wrong=wrong.name, sha=meta.get("sha"), size=meta.get("size"),
+                               cpu=round(alone, 3), cpu_loaded=round(seen, 3), reference_cpu=meta.get("ref_cpu"))
             self._slow[wrong.name] = [seen, alone]
         return self._slow[wrong.name]
 
@@ -1638,6 +1638,9 @@ def targeted(ctx: Context, wrong: Solution) -> None:
                 tried.append(h)
             o = ctx.try_break(wrong, test, f"targeted-{focus}-r{rnd}", already_valid=True)
             ref = ctx.judge.expected(test) if o.status == "PASSED" else None  # cached: no extra run
+            ctx.event("targeted_test", wrong=wrong.name, sha=h, round=rnd, size=len(test.encode()),
+                      status=o.status, verdict=o.verdict, cpu=o.cpu if o.cpu or o.rss else None,
+                      reference_cpu=ref.cpu if ref else None, memory_mb=o.rss or None)
             base = baseline(ctx, wrong) if ref is not None else (0.0, 0.0)
             mem = (ctx.p.memory_mb, memory_base(ctx, wrong)) if ref is not None else (0, 0.0)
             history.append(_history_line(len(history) + 1, test, o, ctx.judge.validator is not None, ref,

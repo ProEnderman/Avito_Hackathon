@@ -49,6 +49,7 @@ def solve_problem(p: Problem, llm: LLM, run_dir: Path, out_dir: Path, force: boo
         print(f"[{p.id}] cannot prepare reference solution: {exc}", flush=True)
         return None
     ctx = Context(p, judge, llm, run_dir / p.id, out_dir, force=force, fresh_assets=fresh_assets)
+    ctx.event("problem_start")
     for name, note in judge.compile_notes.items():
         ctx.event("compile_fallback", solution=name, attempt=note)
         ctx.log(f"{name} compiled only with fallback: {note}")

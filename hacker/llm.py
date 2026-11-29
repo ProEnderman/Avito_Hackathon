@@ -10,7 +10,7 @@ the request), the reservation stays charged. Hence:
   * a bad key or an exhausted quota stops every LLM call of the run;
   * LLM_TOKEN_BUDGET is a hard stop that also counts requests in flight and possibly charged failures.
 
-Every call is logged to runs/<run_id>/llm/ so experiments can be analysed for the defense.
+Every call is logged to runs/<run_id>/llm/ with live progress in dialogue.log.
 LLM_BASE_URL=mock:<dir> replays canned answers from <dir>/[<tag>/]<kind>.md (pipeline self-tests).
 """
 from __future__ import annotations
@@ -74,6 +74,25 @@ def _retry_after(headers) -> float | None:
 _CONTEXT_RE = re.compile(r"maximum context length (?:is|of) (\d+)", re.I)
 _PROMPT_RE = re.compile(r"(\d+) (?:tokens )?in the messages|has (\d+) input tokens|(\d+) tokens from the input", re.I)
 _MIN_COMPLETION = 1024
+_JOURNAL_REQUEST = re.compile(r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] REQUEST #([0-9]{1,9}) task=")
+
+
+def _last_log_id(log_dir: Path | None) -> int:
+    if log_dir is None:
+        return 0
+    last = max((int(match[1]) for path in log_dir.glob("*.json")
+                if (match := re.match(r"([0-9]{1,9})-", path.name))), default=0)
+    try:
+        with (log_dir / "dialogue.log").open(encoding="utf-8", errors="replace") as stream:
+            # An interrupted run can have a request in the journal with no final JSON record.
+            previous_blank = True
+            for line in stream:
+                if previous_blank and (match := _JOURNAL_REQUEST.match(line)):
+                    last = max(last, int(match[1]))
+                previous_blank = line == "\n"
+    except OSError:
+        pass
+    return last
 
 
 def _smaller_completion(msg: str, max_tokens: int) -> int | None:
@@ -99,7 +118,8 @@ class LLM:
     def __init__(self, log_dir: Path | None = None):
         self.log_dir = log_dir
         self._sem = threading.Semaphore(SETTINGS.llm_concurrency)
-        self._seq = itertools.count(1)
+        self._seq = itertools.count(_last_log_id(log_dir) + 1)
+        self._journal_lock = threading.Lock()
         self._lock = threading.Lock()
         self._shrink_noted = False
         self.calls = 0
@@ -163,6 +183,11 @@ class LLM:
         max_tokens = max_tokens or SETTINGS.llm_max_tokens
         est_in = estimate_prompt_tokens(messages)
         start = time.monotonic()
+        call_id = next(self._seq)
+        label = f"#{call_id:05d} task={tag} {kind}"
+        if self.log_dir is not None:
+            self._journal(f"REQUEST {label} model={SETTINGS.llm_model} max_tokens={max_tokens}",
+                          "\n\n".join(f"[{m.get('role', '')}]\n{m.get('content', '')}" for m in messages))
         try:
             if SETTINGS.llm_base_url.startswith("mock:"):
                 with self._sem:
@@ -173,16 +198,22 @@ class LLM:
                     with self._lock:
                         self.calls += 1
             else:
-                reply = self._remote(messages, temperature, max_tokens, est_in)
+                reply = self._remote(messages, temperature, max_tokens, est_in, label)
         except Exception as exc:  # noqa: BLE001 - every client-side failure becomes an LLMError
             with self._lock:
                 self.failed_calls += 1
-            self._log(kind, tag, messages, f"<<ERROR>> {exc!r}", {}, time.monotonic() - start, temperature, "")
+            seconds = time.monotonic() - start
+            self._log(call_id, kind, tag, messages, f"<<ERROR>> {exc!r}", {}, seconds, temperature, "", max_tokens)
+            self._journal(f"ERROR {label} elapsed={seconds:.1f}s", str(exc))
             if isinstance(exc, LLMError):
                 raise
             raise LLMError(f"unexpected client error: {exc!r}") from exc
-        self._log(kind, tag, messages, str(reply), reply.usage, time.monotonic() - start, temperature,
-                  reply.finish_reason)
+        seconds = time.monotonic() - start
+        self._log(call_id, kind, tag, messages, str(reply), reply.usage, seconds, temperature,
+                  reply.finish_reason, max_tokens)
+        self._journal(f"RESPONSE {label} elapsed={seconds:.1f}s finish={reply.finish_reason} "
+                      f"tokens_in={reply.usage.get('prompt_tokens', '?')} "
+                      f"tokens_out={reply.usage.get('completion_tokens', '?')}", str(reply))
         return reply
 
     def ping(self) -> str:
@@ -301,7 +332,7 @@ class LLM:
                 print("[llm] API is available again", flush=True)
             self._pause_started = 0.0
 
-    def _remote(self, messages, temperature, max_tokens, est_in) -> Reply:
+    def _remote(self, messages, temperature, max_tokens, est_in, label) -> Reply:
         if not SETTINGS.llm_base_url:
             raise self._disable("LLM_BASE_URL is not set (see .env.example)")
         if not SETTINGS.llm_api_key:
@@ -323,6 +354,7 @@ class LLM:
         headers = {"Content-Type": "application/json; charset=utf-8",
                    "Authorization": f"Bearer {SETTINGS.llm_api_key}"}
         last, charged, attempt = "?", 0, 0
+        http_attempt = 0
         est_out = max_tokens
         while attempt < 6:
             self._wait_if_paused()  # outside the concurrency slot
@@ -332,7 +364,14 @@ class LLM:
                 if not wait:
                     used = None
                     try:
+                        http_attempt += 1
+                        self._journal(f"HTTP attempt={http_attempt} {label} timeout={SETTINGS.llm_timeout:g}s "
+                                      f"max_tokens={max_tokens}", "")
+                        sent_at = time.monotonic()
                         kind, info = self._post(url, body, headers)
+                        if kind != "ok":
+                            self._journal(f"HTTP failure {label} attempt={http_attempt} "
+                                          f"elapsed={time.monotonic() - sent_at:.1f}s", info["msg"])
                         if kind == "ok":
                             usage = info.usage
                             if usage.get("prompt_tokens") is None and usage.get("completion_tokens") is None:
@@ -461,14 +500,26 @@ class LLM:
                     return cand.read_text(encoding="utf-8")
         raise LLMError(f"mock: no canned answer for kind={kind!r} tag={tag!r} in {base}")
 
-    def _log(self, kind, tag, messages, text, usage, seconds, temperature, finish_reason):
+    def _journal(self, header: str, body: str) -> None:
+        if self.log_dir is None:
+            return
+        with self._journal_lock:
+            try:
+                self.log_dir.mkdir(parents=True, exist_ok=True)
+                with (self.log_dir / "dialogue.log").open("a", encoding="utf-8", errors="backslashreplace") as stream:
+                    print(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] {header}\n{body}", file=stream)
+            except OSError as exc:
+                print(f"[llm] cannot write dialogue log: {exc}", flush=True)
+
+    def _log(self, call_id, kind, tag, messages, text, usage, seconds, temperature, finish_reason, max_tokens):
         if not self.log_dir:
             return
         try:
             self.log_dir.mkdir(parents=True, exist_ok=True)
-            name = f"{next(self._seq):05d}-{tag or 'x'}-{kind}.json".replace("/", "_")
+            name = f"{call_id:05d}-{tag or 'x'}-{kind}.json".replace("/", "_")
             (self.log_dir / name).write_text(json.dumps({
-                "kind": kind, "tag": tag, "seconds": round(seconds, 2), "temperature": temperature,
+                "call_id": call_id, "kind": kind, "tag": tag, "max_tokens": max_tokens,
+                "seconds": round(seconds, 2), "temperature": temperature,
                 "finish_reason": finish_reason, "usage": usage, "messages": messages, "response": text,
             }, ensure_ascii=False, indent=1), encoding="utf-8")
         except OSError:

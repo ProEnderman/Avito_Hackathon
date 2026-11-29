@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Харнесс — мониторинг прогона</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="brand"><span class="brand-icon" aria-hidden="true">&gt;_</span> Харнесс</div>
+      <div class="live-tools">
+        <span id="connection" class="connection">Подключение</span>
+        <button id="refresh" class="button" type="button">Обновить</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div class="run-heading">
+      <div>
+        <h1 id="run-title">Прогон</h1>
+        <span id="run-id" class="mono muted"></span>
+      </div>
+      <span id="run-status" class="badge neutral">Загрузка</span>
+    </div>
+
+    <nav id="pair-links" class="pair-links" aria-label="Решения" hidden></nav>
+
+    <section class="metrics" aria-label="Сводка прогона">
+      <article class="metric">
+        <div class="metric-label">Пиковое время CPU</div>
+        <div class="metric-value" id="peak">—</div>
+        <div class="metric-caption" id="peak-note">По замерам целевых тестов</div>
+      </article>
+      <article class="metric">
+        <div class="metric-label">Целевые тесты</div>
+        <div class="metric-value" id="test-count">—</div>
+        <div class="metric-caption" id="stress-note">Ожидание замеров</div>
+      </article>
+      <article class="metric">
+        <div class="metric-label">Запросы к Qwen</div>
+        <div class="metric-value" id="call-count">—</div>
+        <div class="metric-caption" id="call-note">Ожидание запросов</div>
+      </article>
+      <article class="metric">
+        <div class="metric-label">Результат</div>
+        <div class="metric-value metric-result" id="result">—</div>
+        <div class="metric-caption" id="result-note">Ожидание проверки</div>
+      </article>
+    </section>
+
+    <div class="workspace">
+      <div class="column">
+        <section class="panel" aria-labelledby="measure-title">
+          <div class="panel-head">
+            <div>
+              <h2 id="measure-title">Замеры тестов</h2>
+              <div id="limit-note" class="caption">Оригинальная сборка и эталон</div>
+            </div>
+          </div>
+          <div id="cpu-chart" class="chart"></div>
+          <div class="table-wrap" tabindex="0" aria-label="Таблица замеров и профиль query">
+            <table id="tests-table" hidden>
+              <caption class="sr-only">Измерения целевых тестов</caption>
+              <thead><tr>
+                <th scope="col">Тест</th><th scope="col">CPU</th><th scope="col">Эталон</th>
+                <th scope="col">Память</th><th scope="col">Профиль</th><th scope="col">Вердикт</th>
+              </tr></thead>
+              <tbody id="tests"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="hyp-title">
+          <div class="panel-head">
+            <h2 id="hyp-title">Гипотезы Qwen</h2>
+            <label id="round-picker" class="round-picker" hidden>Раунд
+              <select id="round-select"></select>
+            </label>
+          </div>
+          <div id="hypotheses" class="hypotheses"></div>
+        </section>
+
+        <section class="panel" aria-labelledby="event-title">
+          <div class="panel-head"><h2 id="event-title">События харнесса</h2></div>
+          <ol id="events" class="events"></ol>
+        </section>
+      </div>
+
+      <section class="panel request-panel" aria-labelledby="call-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="call-title">Запросы к Qwen</h2>
+            <div id="request-meta" class="caption">Журнал API</div>
+          </div>
+        </div>
+        <ol id="calls" class="calls" aria-label="Запросы в обратном порядке"></ol>
+        <div id="call-detail" class="call-detail"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

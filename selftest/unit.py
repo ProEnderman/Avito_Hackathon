@@ -678,14 +678,47 @@ class _FakeAPI:
         SETTINGS.llm_api_key = "test-key"
         SETTINGS.llm_timeout = 5
 
-    def run(self, plan, **kw):
+    def run(self, plan, log_dir=None, **kw):
         self.plan, self.requests, self.bodies = list(plan), 0, []
-        llm = LLM()
+        llm = LLM(log_dir)
         llm.backoff_scale = 0.001
         try:
             return llm, llm.chat([{"role": "user", "content": "hi"}], kind="t", **kw), None
         except LLMError as exc:
             return llm, None, exc
+
+
+@test
+def llm_dialogue_log():
+    api = _FakeAPI()
+    log_dir = TMP / "dialogue"
+    log_dir.mkdir()
+    legacy = log_dir / "00007-t2-t.json"
+    legacy.write_text('{"usage": {}}', encoding="utf-8")
+    journal_path = log_dir / "dialogue.log"
+    journal_path.write_text(
+        "\n[2026-01-01 00:00:00] REQUEST #00008 task=t2 t model=mock max_tokens=2048\n[user]\ninterrupted\n",
+        encoding="utf-8",
+    )
+
+    _, reply, _ = api.run([("incomplete",), ("ok", "hello")], log_dir=log_dir, tag="t2", max_tokens=2048)
+    eq((reply, api.requests), ("hello", 2))
+    journal = journal_path.read_text(encoding="utf-8")
+    stages = ["REQUEST #00009 task=t2 t", "HTTP attempt=1 #00009", "HTTP failure #00009",
+              "IncompleteRead", "HTTP attempt=2 #00009", "RESPONSE #00009"]
+    offsets = [journal.find(stage) for stage in stages]
+    assert min(offsets) >= 0 and offsets == sorted(offsets), journal
+    assert "[user]\nhi" in journal and "finish=stop tokens_in=10 tokens_out=5" in journal
+    record = json.loads((log_dir / "00009-t2-t.json").read_text(encoding="utf-8"))
+    eq((record["call_id"], record["max_tokens"], record["response"]), (9, 2048, "hello"))
+    eq(legacy.read_text(encoding="utf-8"), '{"usage": {}}', "an earlier run's JSON is preserved")
+
+    _, _, err = api.run([("status", 401, {"error": "bad key"}, {})], log_dir=log_dir, tag="t2")
+    assert isinstance(err, LLMUnavailable)
+    journal = journal_path.read_text(encoding="utf-8")
+    assert "ERROR #00010 task=t2 t" in journal and "Authorization:" not in journal
+    error = json.loads((log_dir / "00010-t2-t.json").read_text(encoding="utf-8"))
+    assert error["response"].startswith("<<ERROR>> ")
 
 
 @test
@@ -885,6 +918,38 @@ def foreign_out_dir():
     eq([m.name for m in out.glob("*/*.json") if "wrong" in json.loads(m.read_text())], [],
        "nothing aside is ever collected for upload")
     assert strategies.out_belongs(out, new)
+
+
+@test
+def dashboard_run_logs():
+    """Resume a run with pre-journal call records, and show each pair's own submission verdict."""
+    from datetime import datetime
+    from hacker.dashboard import Dashboard
+
+    run = TMP / "dashboard-run"
+    llm = run / "llm"
+    llm.mkdir(parents=True)
+    out = TMP / "dashboard-out"
+    out.mkdir()
+    (llm / "00001-t1-tests-t1-1.json").write_text(json.dumps({
+        "tag": "t1", "kind": "tests-t1-1", "response": "old reply",
+        "usage": {"completion_tokens": 8},
+    }), encoding="utf-8")
+    at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    (llm / "dialogue.log").write_text(f"[{at}] REQUEST #00002 task=t1 tests-t1-2\nan input\n\n", encoding="utf-8")
+    (out / "submissions.json").write_text(json.dumps({
+        "pairs": {"t1-1": {"submission": "s", "official": "HACKED", "official_source": "status"}},
+        "submissions": [{"id": "s", "ok": True, "pairs": ["t1-1", "t1-2"]}],
+        "status": {"s": {"response": {"state": "DONE", "results": {"t1-1": "HACKED", "t1-2": ["INVALID_TEST"]}}}},
+    }), encoding="utf-8")
+    dashboard = Dashboard(run, out, ["t1-1", "t1-2"], 2)
+    first, second = dashboard.state("t1-1"), dashboard.state("t1-2")
+    eq(first["status"], "hacked")
+    eq(first["submissions"][0]["status"], "HACKED")
+    eq([(c["id"], c["status"]) for c in first["calls"]], [(1, "done")])
+    eq(second["submissions"][0]["verdict"], "INVALID_TEST")
+    eq([(c["id"], c["status"]) for c in second["calls"]], [(2, "queued")])
+    eq(dashboard.call(1)["reply"], "old reply")
 
 
 def main() -> int:
