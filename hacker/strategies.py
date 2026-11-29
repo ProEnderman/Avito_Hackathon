@@ -800,7 +800,9 @@ def dispute_validator(ctx: Context, wrong: Solution, rejected: list[tuple[str, s
         return []
     cases = []
     # An input the server cannot even accept is not the validator's mistake; filter before bounding the runs.
-    cands = [(t, e) for t, e in rejected if not e.startswith(INPUT_TOO_LARGE) and not ctx.is_rejected(wrong, t)]
+    # Only inputs small enough for the model to check in full (see input_confirmed below).
+    cands = [(t, e) for t, e in rejected if not e.startswith(INPUT_TOO_LARGE) and not ctx.is_rejected(wrong, t)
+             and len(t) <= DISPUTE_MAX_CHARS]
     for test, err in cands[:8]:
         if len(cases) >= 3:
             break
@@ -821,7 +823,15 @@ def dispute_validator(ctx: Context, wrong: Solution, rejected: list[tuple[str, s
         return []
     items = call(new, "validate", {"tests": [t for t, _ in cases]}, budget=60)
     accepted = [t for (t, _), it in zip(cases, items) if it.error is None]
-    ctx.event("validator_dispute", wrong=wrong.name, disputed=len(cases), accepted=len(accepted))
+    # A loosened validator throws real constraints away (1.5 where the statement says integers): every input it
+    # now accepts needs a separate yes from the model, asked without the "too strict" framing.
+    confirmed = [t for t in accepted if input_confirmed(ctx, t)]
+    ctx.event("validator_dispute", wrong=wrong.name, disputed=len(cases), accepted=len(accepted),
+              confirmed=len(confirmed))
+    if len(confirmed) < len(accepted):
+        ctx.log(f"validator dispute ({wrong.name}): an independent check found accepted input(s) invalid, "
+                "the validator stays as it was")
+        return []
     if not accepted:
         ctx.log(f"validator dispute ({wrong.name}): the model kept its checks")
         return []
@@ -832,6 +842,22 @@ def dispute_validator(ctx: Context, wrong: Solution, rejected: list[tuple[str, s
     ctx.log(f"validator dispute ({wrong.name}): {len(accepted)} rejected input(s) are valid after all, "
             "validator replaced")
     return accepted
+
+
+DISPUTE_MAX_CHARS = 3000
+
+
+def input_confirmed(ctx: Context, test: str) -> bool:
+    """The model's yes/no on whether `test` satisfies every input constraint of the statement (no = also on errors)."""
+    try:
+        text = ctx.llm.chat(prompts.msgs(prompts.input_valid(ctx.p, test)), kind="input-valid", tag=ctx.p.id,
+                            temperature=0.0, max_tokens=3000)
+    except LLMError as exc:
+        ctx.event("llm_error", kind="input-valid", error=str(exc)[:300])
+        return False
+    ok = json_bool(text, "valid") is True
+    ctx.event("input_valid", valid=ok, answer=text[-300:])
+    return ok
 
 
 def revalidate_found(ctx: Context) -> None:

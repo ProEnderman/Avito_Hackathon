@@ -103,16 +103,34 @@ def validator_dispute(cases: list[tuple[str, str]]) -> str:
     shown = "\n---\n".join(
         f"input of {len(t.encode())} bytes, {t.count(chr(10))} lines; its beginning:\n{t[:300]}\n"
         f"your validator: {err.strip()[-300:]}" for t, err in cases[:5])
-    return f"""Your validator REJECTS these inputs, but the reference solution handles each of them without error:
+    return f"""Your validator REJECTS these inputs. Check whether each rejection is justified by the statement:
 {shown}
 
-An input is invalid only if it breaks a constraint or guarantee that the statement states for the INPUT
-(format, ranges, counts, the total input size, explicit guarantees). Limits on the total size of the input
-(bytes, lines, the sum of n) are real constraints: keep them. Inputs for which the statement prescribes a
-special output (contradictory or inconsistent data, "impossible", -1, NO) are VALID.
+An input is invalid if it breaks any constraint or guarantee that the statement states for the INPUT: format,
+TYPES (if the statement says integers, a token like 1.5 or 1e3 is invalid: never turn an int check into a
+float one), ranges, counts, distinctness, sortedness, connectivity or other structural guarantees, the total
+input size (bytes, lines, the sum of n). That a solution does not crash on an input proves nothing: solutions
+silently accept invalid data. Only inputs for which the statement prescribes a special output (contradictory
+or inconsistent data, "impossible", -1, NO) are VALID although they look wrong.
 For each input, find the exact sentence of the statement that it violates. If there is such a sentence, keep
 that check and answer with the same code unchanged. Otherwise remove the check so that the input is accepted.
 Answer with the full code in one ```python block."""
+
+
+def input_valid(p: Problem, inp: str) -> str:
+    """An independent second opinion before the validator is loosened (no "your validator is too strict" framing)."""
+    return f"""{_statement(p)}
+## Question
+Input:
+```
+{inp.rstrip()}
+```
+Is this input VALID for the problem above? List every constraint and guarantee the statement gives for the
+input (format, types such as integers, ranges, counts, distinctness, structural guarantees) and check each one
+against this input, one short line per constraint (do not solve the problem). Data for which the statement
+prescribes a special output (contradictory or inconsistent data, "impossible", -1, 0, NO) is VALID input: the
+statement expects it. Then end with JSON: {{"valid": true or false, "violated": "<the violated
+constraint quoted from the statement, or empty>"}}"""
 
 
 def validator_speed(error: str, size: int) -> str:
