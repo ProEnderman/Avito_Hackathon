@@ -297,7 +297,10 @@ def compile_fallbacks():
                       "std::cout<<m.contains(1)<<std::popcount(7u)<<\"\\n\";}")
     eq(run_cmd(executable(avx), "3 4\n", cpu_limit=1.0).stdout, "7\n", "avx")
     eq(run_cmd(executable(c20), "", cpu_limit=1.0).stdout, "13\n", "c++20")
-    assert "avx" in COMPILE_NOTES and "c20" in COMPILE_NOTES
+    assert "c20" in COMPILE_NOTES, COMPILE_NOTES
+    import platform
+    if platform.machine().lower() not in ("x86_64", "amd64", "i386", "i686"):  # x86 compiles the pragma as is
+        assert "avx" in COMPILE_NOTES, "an x86-only target pragma is dropped on another CPU"
 
 
 @test
