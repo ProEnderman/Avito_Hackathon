@@ -239,6 +239,10 @@ class Outcome:
         return self.status == "BROKEN"
 
 
+def _out_of_memory(stderr: str) -> bool:
+    return "MemoryError" in stderr or "bad_alloc" in stderr
+
+
 def _short(s: str, n: int = 300) -> str:
     s = s.strip()
     return s if len(s) <= n else s[:n] + f"... [{len(s)} chars]"
@@ -412,7 +416,9 @@ class Judge:
     def _crash_outcome(self, res: RunResult, limit: float) -> Outcome | None:
         """Outcome for a run that did not finish normally; None when its output must be compared."""
         if res.verdict in ("RE", "MLE", "OLE"):
-            return Outcome("BROKEN", res.verdict, f"exit={res.exit_code} rss={res.max_rss_mb:.0f}MB "
+            # MemoryError / bad_alloc: the address-space limit stopped an allocation before RSS reached the limit
+            verdict = "MLE" if res.verdict == "RE" and _out_of_memory(res.stderr) else res.verdict
+            return Outcome("BROKEN", verdict, f"exit={res.exit_code} rss={res.max_rss_mb:.0f}MB "
                                                   f"{_short(res.stderr, 200)}", res.cpu)
         if res.verdict == "TLE":
             return Outcome("BROKEN", "TLE", f"cpu={res.cpu:.2f}s > {limit:.2f}s", res.cpu)

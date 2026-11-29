@@ -109,6 +109,46 @@ def _make_rss_reader():
     return read_linux
 
 
+def _read_own_hwm() -> int:
+    """Peak resident memory of this process (VmHWM, bytes; 0 if unknown)."""
+    try:
+        with open("/proc/self/status", "rb") as fh:
+            for line in fh:
+                if line.startswith(b"VmHWM:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def _make_hwm_reader():
+    """Linux: pid -> peak resident memory of the program it runs now (VmHWM, bytes), None while it is still the
+    copy of this process made by fork() (before exec) or when unknown.
+
+    ru_maxrss cannot be used alone: Linux carries the peak of the pre-exec memory over exec(), so every child of
+    a big parent process looks big (a 300 MB parent makes `pass` an MLE)."""
+    if IS_MAC:
+        return None
+    try:
+        own = Path("/proc/self/cmdline").read_bytes()
+    except OSError:
+        return None
+
+    def read(pid: int) -> int | None:
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                if fh.read() == own:
+                    return None
+            with open(f"/proc/{pid}/status", "rb") as fh:
+                for line in fh:
+                    if line.startswith(b"VmHWM:"):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            return None
+        return None
+    return read
+
+
 class _Watchdog:
     """A single background thread that kills children exceeding their wall-clock or memory limit."""
 
@@ -119,9 +159,10 @@ class _Watchdog:
         self._jobs: dict[int, dict] = {}
         self._thread: threading.Thread | None = None
         self._rss = _make_rss_reader()
+        self._hwm = _make_hwm_reader()
 
     def watch(self, pid: int, deadline: float, mem_bytes: int) -> dict:
-        entry = {"deadline": deadline, "mem": mem_bytes, "reason": None}
+        entry = {"deadline": deadline, "mem": mem_bytes, "reason": None, "hwm": 0}
         with self._cond:
             self._jobs[pid] = entry
             if self._thread is None:
@@ -146,8 +187,15 @@ class _Watchdog:
                     if entry["reason"]:
                         continue
                     reason = None
+                    if self._hwm is not None:
+                        hwm = self._hwm(pid)
+                        if hwm is not None and hwm > entry["hwm"]:
+                            entry["hwm"] = hwm
                     if now > entry["deadline"]:
                         reason = "wall"
+                    elif entry["mem"] and self._hwm is not None:
+                        if entry["hwm"] > entry["mem"]:
+                            reason = "mem"
                     elif entry["mem"] and self._rss is not None:
                         rss = self._rss(pid)
                         if rss is not None and rss > entry["mem"]:
@@ -309,6 +357,10 @@ def run_cmd(
     ru = proc.rusage
     cpu = (ru.ru_utime + ru.ru_stime) if ru else wall
     rss = (ru.ru_maxrss / (1024 * 1024) if IS_MAC else ru.ru_maxrss / 1024) if ru else 0.0
+    if not IS_MAC and rss * (1 << 20) <= _read_own_hwm() + (1 << 20):
+        # ru_maxrss may be this process's memory inherited through fork(): only a value above our own peak is
+        # the child's; otherwise take the peak the watchdog read from the child itself (0 = too short to read)
+        rss = entry["hwm"] / (1 << 20)
     code = proc.returncode
     reason = entry["reason"]
 
