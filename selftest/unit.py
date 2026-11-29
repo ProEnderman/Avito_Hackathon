@@ -353,14 +353,15 @@ def ub_probe_builds():
     judge.p = types.SimpleNamespace(time_limit=1.0, memory_mb=256)
     judge.wrong_cmds = {s.name: executable(s) for s in (oob, deep, fine)}
     judge._probe_cmds, judge._probe_lock = {}, threading.Lock()
-    assert "out-of-bounds" in judge.ub_probe(oob, "5\n"), "bounds-checked build aborts"
-    eq(judge.ub_probe(fine, "5\n"), "", "no undefined behaviour")
-    if IS_MAC:  # 30000 frames of ~600 bytes: fine with 256 MiB, too deep for 8 MiB
-        eq(run_cmd(executable(deep), "30000\n", cpu_limit=2.0).verdict, "OK", "256 MiB stack")
-        assert "8 MiB stack" in judge.ub_probe(deep, "30000\n"), "the 8 MiB stack build crashes"
     old = SETTINGS.ub_probe
-    SETTINGS.ub_probe = False
+    SETTINGS.ub_probe = True  # the default is on only on macOS
     try:
+        assert "out-of-bounds" in judge.ub_probe(oob, "5\n"), "bounds-checked build aborts"
+        eq(judge.ub_probe(fine, "5\n"), "", "no undefined behaviour")
+        if IS_MAC:  # 30000 frames of ~600 bytes: fine with 256 MiB, too deep for 8 MiB
+            eq(run_cmd(executable(deep), "30000\n", cpu_limit=2.0).verdict, "OK", "256 MiB stack")
+            assert "8 MiB stack" in judge.ub_probe(deep, "30000\n"), "the 8 MiB stack build crashes"
+        SETTINGS.ub_probe = False
         eq(judge.ub_probe(oob, "5\n"), "", "UB_PROBE=0")
     finally:
         SETTINGS.ub_probe = old
