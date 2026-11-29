@@ -56,6 +56,90 @@ def deep_hypothesis_handoff():
     eq(_deep_plan(response), rows)
 
 
+def _deep_prompt_table(messages):
+    table = messages[-1]["content"].split("## Hypothesis table\n", 1)[1]
+    return json.loads(table.split("\n\n## Task", 1)[0])
+
+
+def _check_deep_generation_dispatch(interrupt: bool):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from hacker.judge import Judge
+    from hacker.problem import load_problem
+    from hacker.strategies import STOP, Context, targeted
+
+    problem = load_problem(ROOT / "selftest/problems/t2")
+    wrong = problem.wrongs[0]
+    plan = [{"kind": "output", "claim": "Inspect the selected index."},
+            {"kind": "output", "claim": "Inspect the treatment of the final element."}]
+    requests = []
+    interrupt_on_second = interrupt
+    profile = "query profile: visits=12"
+
+    def chat(messages, *, kind, **kwargs):
+        nonlocal interrupt_on_second
+        if kind.startswith("analysis-"):
+            assert not requests, "resume must keep the original plan"
+            return json.dumps({"hypotheses": plan})
+        table = _deep_prompt_table(messages)
+        eq(len(table), 1, "each generation request carries one hypothesis")
+        index = table[0]["hypothesis_id"]
+        requests.append((index, table[0]["claim"]))
+        if index == 2:
+            assert profile in messages[-1]["content"]
+        if index == 2 and interrupt_on_second:
+            interrupt_on_second = False
+            STOP.set()
+            raise LLMUnavailable("interrupted by user")
+        # An extra label in the first answer must not mark the next hypothesis covered.
+        labels = [1, 2] if index == 1 else [2]
+        rows = [{"input": "2\n2 1\n", "scale": "single", "hypothesis_id": label} for label in labels]
+        return "def tests():\n    return " + repr(rows)
+
+    root = TMP / ("hypothesis-resume" if interrupt else "one-hypothesis")
+    work = root / "before"
+    ctx = Context(problem, Judge(problem), SimpleNamespace(chat=chat), work, root / "out")
+    evaluate = ctx.judge.evaluate
+
+    def evaluate_with_profile(*args, **kwargs):
+        outcome = evaluate(*args, **kwargs)
+        outcome.profile = profile
+        return outcome
+
+    STOP.clear()
+    try:
+        with patch.multiple(SETTINGS, focus_order="deep", analysis_rounds=1, repair_attempts=0):
+            with patch.object(ctx.judge, "evaluate", evaluate_with_profile):
+                targeted(ctx, wrong)
+            if interrupt:
+                eq(ctx.load_history(wrong.name)["round"], 0)
+                STOP.clear()
+                ctx = Context(problem, Judge(problem), SimpleNamespace(chat=chat), root / "after", root / "out")
+                targeted(ctx, wrong)
+        expected = [(i, row["claim"]) for i, row in enumerate(plan, 1)]
+        eq(requests, expected + expected[-1:] if interrupt else expected)
+        logs = [work / "events.jsonl"]
+        if interrupt:
+            logs.append(ctx.work / "events.jsonl")
+        events = [json.loads(line) for log in logs for line in log.read_text().splitlines()]
+        eq(sum(e["event"] == "deep_input" for e in events), 1, "reuse the result of an identical input")
+        eq([e["hypothesis"] for e in events if e["event"] == "deep_test"], [1, 2])
+        eq([e["profile"] for e in events if e["event"] == "deep_test"], [profile, profile])
+    finally:
+        STOP.clear()
+
+
+@test
+def deep_generation_sends_one_hypothesis_per_request():
+    _check_deep_generation_dispatch(interrupt=False)
+
+
+@test
+def deep_generation_reuses_results_after_resume():
+    _check_deep_generation_dispatch(interrupt=True)
+
+
 @test
 def partial_deep_batch():
     import shutil
@@ -71,11 +155,11 @@ def partial_deep_batch():
         "print(1 if a==[1,9,2] else a.index(max(a))+1)\n")
     mock = root / "mock/t2"
     shutil.copytree(ROOT / "selftest/mock/t2", mock)
-    plan = [{"kind": "output", "claim": "Compare the index."}, {"kind": "time", "claim": "Measure scan cost."}]
+    plan = [{"kind": "time", "claim": "Measure scan cost."}]
     (mock / "analysis.md").write_text(json.dumps({"hypotheses": plan}))
-    rows = [{"input": "3\n1 9 2\n", "scale": "small", "hypothesis_id": 2},
-            {"input": "3\n1 9 2\n", "scale": "single", "hypothesis_id": 1},
-            {"input": "0\n", "scale": "large", "hypothesis_id": 2}]
+    rows = [{"input": "3\n1 9 2\n", "scale": "small", "hypothesis_id": 1},
+            {"input": "3\n1 9 2\n", "scale": "intermediate", "hypothesis_id": 1},
+            {"input": "0\n", "scale": "large", "hypothesis_id": 1}]
     (mock / "tests.md").write_text("def tests():\n    return " + repr(rows))
     env = dict(os.environ, LLM_BASE_URL="mock:" + str(root / "mock"), OUT_DIR=str(root / "out"),
                RUNS_DIR=str(root / "runs"), BUILD_DIR=str(root / "build"), CONFIRM_RUNS="3")
@@ -87,7 +171,186 @@ def partial_deep_batch():
     events = [json.loads(line) for line in (root / "runs/check/t2/events.jsonl").read_text().splitlines()]
     eq(sum(e["event"] == "deep_input" for e in events), 1, "one evaluation before normal confirmations")
     eq(sum(e["event"] == "deep_invalid" for e in events), 1)
-    eq({e["hypothesis"] for e in events if e["event"] == "deep_test"}, {1, 2})
+    eq([e["scale"] for e in events if e["event"] == "deep_test"], ["small"])
+
+
+def _resume_deep_round(partial: bool, *, interrupted: bool = True):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from hacker.judge import Judge
+    from hacker.llm import Reply
+    from hacker.problem import load_problem
+    from hacker.strategies import STOP, Context, targeted
+
+    scenario = "partial" if partial else "empty" if interrupted else "unavailable"
+    root = TMP / f"deep-resume-{scenario}"
+    problem_dir = root / "resume"
+    problem_dir.mkdir(parents=True)
+    (problem_dir / "statement.md").write_text("# Identity\nRead and print one positive integer.\n")
+    (problem_dir / "resume-correct.py").write_text("print(int(input()))\n")
+    (problem_dir / "resume-1.py").write_text("print(input().strip())\n")
+    problem = load_problem(problem_dir)
+    wrong = problem.wrongs[0]
+    claim = "Measure the execution cost at three integer sizes."
+    plan = {"hypotheses": [{"kind": "time", "claim": claim}]}
+    cases = [{"hypothesis_id": 1, "scale": scale, "size": size, "input": f"{value}\n"}
+             for scale, size, value in (("small", "1 digit", 1), ("intermediate", "2 digits", 12),
+                                        ("large", "3 digits", 123))]
+
+    def reply(rows):
+        return Reply.make(f"```python\ndef tests():\n    return {rows!r}\n```", "stop")
+
+    calls = []
+
+    def pause(messages, *, kind, **kwargs):
+        calls.append(kind)
+        if kind.startswith("analysis-"):
+            return Reply.make(json.dumps(plan), "stop")
+        if partial and calls.count(kind) == 1:
+            return reply(cases[:1])
+        if interrupted:
+            STOP.set()
+        raise LLMUnavailable("interrupted by user" if interrupted else "model quota exhausted")
+
+    def resume(messages, *, kind, **kwargs):
+        calls.append(kind)
+        assert kind.startswith("tests-"), "resuming generation must reuse the saved analysis"
+        table = _deep_prompt_table(messages)
+        eq(table[0]["claim"], claim)
+        eq(table[0]["cases"], ["intermediate", "large"] if partial else ["small", "intermediate", "large"])
+        return reply(cases)
+
+    def context(work, chat):
+        return Context(problem, Judge(problem), SimpleNamespace(chat=chat), root / work, root / "out")
+
+    def events(work):
+        return [json.loads(line) for line in (root / work / "events.jsonl").read_text().splitlines()]
+
+    STOP.clear()
+    try:
+        with patch.multiple(SETTINGS, focus_order="deep", analysis_rounds=1, repair_attempts=2):
+            before = context("before", pause)
+            targeted(before, wrong)
+            eq(sum(e["event"] == "deep_input" for e in events("before")), int(partial))
+            eq(before.load_history(wrong.name)["round"], 0, "interrupted generation keeps its round")
+
+            STOP.clear()
+            calls.clear()
+            after = context("after", resume)
+            with patch.object(SETTINGS, "focus_order", "exhaustive,deep"):
+                targeted(after, wrong)
+            eq(len(calls), 1, "the completed batch requires just one generation request")
+            resumed = events("after")
+            eq(sum(e["event"] == "deep_input" for e in resumed), 3 - int(partial))
+            eq([e["missing"] for e in resumed if e["event"] == "deep_batch"], [[]])
+            eq(after.load_history(wrong.name)["round"], 1, "completed generation advances the round")
+    finally:
+        STOP.clear()
+
+
+@test
+def interrupted_deep_generation_resumes_saved_plan():
+    _resume_deep_round(partial=False)
+
+
+@test
+def interrupted_deep_generation_resumes_missing_cases():
+    _resume_deep_round(partial=True)
+
+
+@test
+def unavailable_deep_generation_resumes_saved_plan():
+    _resume_deep_round(partial=False, interrupted=False)
+
+
+@test
+def invalid_deep_analysis_during_stop_keeps_round():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from hacker.judge import Judge
+    from hacker.problem import load_problem
+    from hacker.strategies import STOP, Context, targeted
+
+    problem = load_problem(ROOT / "selftest/problems/t2")
+    wrong = problem.wrongs[0]
+    calls = []
+
+    def chat(messages, *, kind, **kwargs):
+        calls.append(kind)
+        if len(calls) == 2:
+            STOP.set()
+        return '{}'
+
+    ctx = Context(problem, Judge(problem), SimpleNamespace(chat=chat), TMP / "stop-analysis", TMP / "stop-out")
+    STOP.clear()
+    try:
+        with patch.multiple(SETTINGS, focus_order="deep", analysis_rounds=1):
+            targeted(ctx, wrong)
+        eq(calls, [f"analysis-{wrong.name}-r0"] * 2)
+        eq(ctx.load_history(wrong.name)["round"], 0)
+    finally:
+        STOP.clear()
+
+
+def _check_targeted_round_review(review_failure: str | None):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from hacker.judge import Judge
+    from hacker.problem import load_problem
+    from hacker.strategies import STOP, Context, targeted
+
+    problem = load_problem(ROOT / "selftest/problems/t2")
+    wrong = problem.wrongs[0]
+    correction = "Compare the same input shape at two different sizes."
+    kinds = []
+
+    def chat(messages, *, kind, **kwargs):
+        kinds.append(kind)
+        content = messages[-1]["content"]
+        if kind.startswith("review-"):
+            assert "did NOT break it" in content
+            assert "1 repeated input" in content
+            if review_failure == "transport":
+                raise LLMError("review temporarily unavailable")
+            if review_failure == "malformed":
+                return r'{"corrections":["\ud800"]}'
+            return json.dumps({"corrections": [correction]})
+        if kind.endswith("r0-general"):
+            return "def tests():\n    return ['2\\n2 1\\n', '2\\n2 1\\n']"
+        assert kind.endswith("r1-edge"), kind
+        eq(correction in content, review_failure is None, "pass review advice to the next search prompt")
+        return "def tests():\n    return ['2\\n3 1\\n']"
+
+    root = TMP / f"review-{review_failure or 'round'}"
+    ctx = Context(problem, Judge(problem), SimpleNamespace(chat=chat), root / "work", root / "out")
+    STOP.clear()
+    try:
+        with patch.multiple(SETTINGS, focus_order="general,edge", analysis_rounds=2):
+            targeted(ctx, wrong)
+        eq(kinds, [f"tests-{wrong.name}-r0-general", f"review-{wrong.name}-r0", f"tests-{wrong.name}-r1-edge"])
+        saved = ctx.load_history(wrong.name)
+        eq(saved["round"], 2)
+        eq(any(correction in item for item in saved["history"]), review_failure is None)
+    finally:
+        STOP.clear()
+
+
+@test
+def targeted_round_review_improves_the_next_prompt():
+    _check_targeted_round_review(review_failure=None)
+
+
+@test
+def targeted_round_continues_after_review_error():
+    _check_targeted_round_review(review_failure="transport")
+
+
+@test
+def targeted_round_continues_after_malformed_review():
+    _check_targeted_round_review(review_failure="malformed")
 
 
 @test
@@ -125,6 +388,73 @@ def python_extraction():
         code = extract_python(v, "gen")
         assert code is not None, v
         compile(code, "x", "exec")
+
+
+@test
+def truncated_python_assets_use_compact_retry():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from hacker.llm import Reply
+    from hacker.strategies import Context, SoftError
+
+    prompt = "Explain your reasoning before giving the Python function."
+    complete = "def helper():\n    return 42\n"
+    reasoning = "Keep the constant 42."
+
+    def run(first_reply, explicit_cap, check, finish_reason="length"):
+        calls = []
+
+        def chat(messages, *, max_tokens, **kwargs):
+            calls.append((messages, max_tokens))
+            if len(calls) == 1:
+                return Reply.make(first_reply, finish_reason)
+            return Reply.make(f"```python\n{complete}```", "stop")
+
+        work = TMP / "truncated-asset"
+        ctx = Context(SimpleNamespace(id="unit"), None, SimpleNamespace(chat=chat), work, TMP)
+        with patch.multiple(SETTINGS, repair_attempts=1, llm_max_tokens=100, llm_long_max_tokens=300):
+            path = ctx.ask_code("helper", prompt, "helper", check, lambda err: f"Fix: {err}",
+                                max_tokens=explicit_cap)
+        assert path is not None
+        eq(path.read_text(encoding="utf-8"), complete)
+        return calls
+
+    def check(path):
+        code = path.read_text(encoding="utf-8")
+        try:
+            compile(code, str(path), "exec")
+        except SyntaxError:
+            raise AssertionError("The incomplete module reached the checker")
+        return None if code == complete else "helper must return 42"
+
+    cases = [
+        (reasoning, None, 300, reasoning),
+        (reasoning + "\n```python\ndef helper():\n    return (", 150, 300, reasoning),
+        (reasoning + "\n```python\ndef helper():\n    return 0\n", 500, 500, "helper must return 42"),
+    ]
+    for reply, explicit_cap, retry_cap, feedback in cases:
+        first, second = run(reply, explicit_cap, check)
+        eq(first[1], explicit_cap)
+        eq(second[1], retry_cap)
+        assert "only" in second[0][0]["content"].lower()
+        assert "overrides" in second[0][0]["content"].lower()
+        eq(second[0][0]["role"], "system")
+        assert prompt in second[0][1]["content"] and feedback in second[0][1]["content"]
+
+    for reply in (f"```python\n{complete}", f"Example:\n```text\n42\n```\n```python\n{complete}"):
+        eq(len(run(reply, None, check)), 1)
+
+    draft = "def helper():\n    return 0\n"
+    _, second = run(draft, None, check, finish_reason="stop")
+    eq(second[1], None)
+    assert "Fix: helper must return 42" in second[0][1]["content"]
+
+    def probe(path):
+        return SoftError("Confirm the earlier result.") if path.read_text(encoding="utf-8") == draft else None
+
+    _, second = run(f"```python\n{draft}", None, probe)
+    assert draft in second[0][1]["content"] and "Confirm the earlier result." in second[0][1]["content"]
 
 
 @test
@@ -329,23 +659,48 @@ def test_size_limit():
 @test
 def python_big_ints():
     sol = TMP / "bigint.py"
-    sol.write_text("n = int(input())\nprint(len(str(n * 2)))\n")
+    sol.write_text("import os, sys\nn = int(input())\nprint(len(str(n * 2)))\n"
+                   "print(sys.dont_write_bytecode, os.environ.get('LANG'))\n")
     r = run_cmd(executable(Solution("bigint", sol, "py")), "9" * 6000 + "\n", cpu_limit=2.0)
-    eq((r.verdict, r.stdout.strip()), ("OK", "6001"), "6000-digit integers like on the judge (no 4300-digit limit)")
+    eq((r.verdict, r.stdout.splitlines()), ("OK", ["6001", "True C.UTF-8"]), "contest Python flags and environment")
 
 
 @test
 def compile_fallbacks():
-    avx = _cpp("avx", '#pragma GCC target("avx2,bmi,popcnt")\n#include <bits/stdc++.h>\n'
-                      "int main(){long long a,b;std::cin>>a>>b;std::cout<<a+b<<\"\\n\";}")
+    target = _cpp("target", '#pragma GCC target("selftest-unsupported-target")\n#include <bits/stdc++.h>\n'
+                            "int main(){long long a,b;std::cin>>a>>b;std::cout<<a+b<<\"\\n\";}")
     c20 = _cpp("c20", "#include <bits/stdc++.h>\nint main(){std::map<int,int> m;m[1]=2;"
                       "std::cout<<m.contains(1)<<std::popcount(7u)<<\"\\n\";}")
-    eq(run_cmd(executable(avx), "3 4\n", cpu_limit=1.0).stdout, "7\n", "avx")
+    eq(run_cmd(executable(target), "3 4\n", cpu_limit=1.0).stdout, "7\n", "unsupported target pragma")
     eq(run_cmd(executable(c20), "", cpu_limit=1.0).stdout, "13\n", "c++20")
-    assert "avx" in COMPILE_NOTES and "c20" in COMPILE_NOTES
+    eq(COMPILE_NOTES.get("target"), "without-target-pragma")
+    eq(COMPILE_NOTES.get("c20"), "gnu++20")
 
 
 # ----------------------------------------------------------------------------- helper driver
+
+@test
+def validator_rejection_feedback():
+    from hacker.judge import validator_failed
+    from hacker.strategies import _why
+
+    mod = TMP / "rejection-messages.py"
+    mod.write_text(
+        "def validate(inp):\n"
+        "    if inp == 'wrong count': raise AssertionError('expected 2 cases, got 1')\n"
+        "    if inp == 'bad number': raise ValueError('case length is not an integer')\n"
+        "    if inp == 'returned rejection': return 'array is empty'\n"
+        "    if inp == 'reserved prefix': return 'VALIDATOR_FAILED: missing case'\n"
+        "    if inp == 'bug': return missing_name\n")
+    items = call(mod, "validate", {"tests": ["wrong count", "bad number", "returned rejection", "bug", "reserved prefix"]})
+    reasons = ["expected 2 cases, got 1", "case length is not an integer", "array is empty"]
+    assert all(it.error.endswith(reason) and "\n" not in it.error for it, reason in zip(items, reasons))
+    assert all(not it.infra for it in items[:3])
+    assert "in validate" in items[3].error and "NameError" in items[3].error
+    assert items[4].error.endswith("missing case") and not validator_failed(items[4].error)
+    eq(_why("invalid input:\n1\nvalidator: Traceback\nAssertionError: wrong count"), "invalid inputs")
+    eq(_why("size tiny: invalid input:\n1\nvalidator: Traceback\nValueError: bad number"), "invalid inputs")
+
 
 @test
 def helper_driver():
@@ -635,24 +990,13 @@ def llm_client_errors():
 
 
 @test
-def llm_hourly_limits():
+def llm_server_quota_and_stage_limits():
     api = _FakeAPI()
-    old = SETTINGS.llm_input_per_hour, SETTINGS.llm_limit_margin
-    SETTINGS.llm_input_per_hour, SETTINGS.llm_limit_margin = 3000, 0.9
-    try:
-        api.plan, api.requests = [("ok", "x", 1000, 10)] * 4, 0
-        llm = LLM()
-        llm.window_seconds = 2.0  # instead of an hour
-        t0 = time.monotonic()
-        for _ in range(4):  # 3 x 1000 input tokens fit under 2700 only if the oldest has left the window
-            llm.chat([{"role": "user", "content": "hi"}], kind="t", max_tokens=10)
-        assert time.monotonic() - t0 >= 1.0, "the 4th call must wait for the hourly window"
-        eq((api.requests, llm.disabled), (4, None), "paced, not failed")
-    finally:
-        SETTINGS.llm_input_per_hour, SETTINGS.llm_limit_margin = old
+    t0 = time.monotonic()
     llm, reply, err = api.run([("status", 429, {"detail": "Token limit exceeded for this hour"}, {"Retry-After": "1"}),
                                ("ok", "after the hourly limit")])
-    eq((reply, llm.disabled), ("after the hourly limit", None), "429 hourly limit: wait and retry")
+    eq((reply, llm.disabled, api.requests), ("after the hourly limit", None, 2), "retry after server hourly limit")
+    assert time.monotonic() - t0 >= 0.9, "the retry must honor the server's Retry-After delay"
     old_retry = SETTINGS.llm_retry_429
     SETTINGS.llm_retry_429 = 0.3
     try:
@@ -668,6 +1012,7 @@ def llm_hourly_limits():
     try:
         llm, reply, err = api.run([("ok", "never sent")], max_tokens=2000)
         assert isinstance(err, LLMUnavailable) and llm.disabled and "stage" in llm.disabled, err
+        assert api.requests == 0
     finally:
         SETTINGS.llm_output_per_stage = old_stage
 
@@ -694,6 +1039,86 @@ def llm_token_budget():
         assert llm.total_tokens <= 2500, (llm.total_tokens, len(results))
     finally:
         SETTINGS.llm_token_budget = old
+
+
+def _offline_stress(batches):
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+
+    from hacker import strategies
+    from hacker.scripts import Item
+
+    calls = []
+    tested = []
+    ctx = Mock()
+    ctx.remaining.return_value = [Solution("example", Path("example.py"), "py")]
+    ctx.judge.validate.side_effect = lambda batch: [
+        "invalid" if test == "invalid" else "VALIDATOR_FAILED: unavailable" if test == "unknown" else None
+        for test in batch
+    ]
+    ctx.judge.expected.side_effect = lambda test: tested.append(test) or SimpleNamespace(ok=True)
+    ctx.judge.judge_many.return_value = [SimpleNamespace(broken=False)]
+
+    def generate(_path, mode, payload, **_kwargs):
+        eq(mode, "gen")
+        size = payload["jobs"][0][1]
+        calls.append(size)
+        return [item if isinstance(item, Item) else Item(item) for item in next(batches[size], ())]
+
+    clock = SimpleNamespace(monotonic=lambda: len(calls))
+    with patch.object(strategies, "call", generate), patch.object(strategies, "time", clock), \
+            patch.object(strategies, "SIZE_SCHEDULE", list(batches)):
+        stats = strategies.stress(ctx, Path("unused.py"), "offline", 80, with_enum=False)
+    return stats, calls, tested, ctx
+
+
+@test
+def stress_retires_duplicate_sizes_independently():
+    from itertools import chain, repeat
+    from unittest.mock import call as mock_call
+
+    stats, calls, tested, ctx = _offline_stress({
+        "tiny": repeat(["tiny"]),
+        "small": chain((["small-1"], ["small-2"], ["small-3"]), repeat(["small-3"])),
+    })
+    eq(stats["stop"], "duplicate saturation")
+    eq(calls, ["tiny", "small"] * 9 + ["small"] * 2)
+    eq(tested, ["tiny", "small-1", "small-2", "small-3"])
+    eq((stats["dupes"], stats["duplicate_only_batches"], stats["saturated_sizes"]), (16, 16, ["tiny", "small"]))
+    for size in ("tiny", "small"):
+        assert mock_call("stress_size_saturated", label="offline", size=size,
+                         consecutive_batches=8) in ctx.event.call_args_list
+
+
+@test
+def stress_duplicate_streak_resets_on_nonqualifying_batches():
+    from itertools import chain, repeat
+
+    from hacker.scripts import Item
+
+    for interruption in ([], ["invalid"], ["unknown"], ["first", Item(None, "generator error", infra=True)]):
+        stats, _, tested, _ = _offline_stress({
+            "tiny": chain((["invalid", "unknown", "first"],), repeat(["first"], 7),
+                          (interruption, ["first"], ["second"]), repeat(["second"])),
+        })
+        eq(tested, ["first", "second"], str(interruption))
+        eq((stats["invalid"], stats["unverifiable"]), (1, 1))
+        eq(stats["stop"], "duplicate saturation")
+        eq(stats["duplicate_only_batches"], 16)
+
+
+@test
+def stress_reports_mixed_generator_exhaustion():
+    from itertools import repeat
+
+    from hacker.scripts import Item
+
+    stats, _, _, _ = _offline_stress({
+        "tiny": repeat(["tiny"]),
+        "small": iter(([Item(None, "generator error", infra=True)],)),
+    })
+    eq(stats["stop"], "generator exhausted")
+    eq((stats["gen_errors"], stats["saturated_sizes"]), (1, ["tiny"]))
 
 
 def main() -> int:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -63,7 +64,9 @@ def _int(name: str, default: str) -> int:
 
 def _find_cxx() -> str:
     # bits/stdc++.h needs real GCC; Apple clang (/usr/bin/g++) does not ship it.
-    for cand in ("g++-15", "g++-14", "g++-13", "g++"):
+    versioned = ("g++-15", "g++-14", "g++-13")
+    candidates = (*versioned, "g++") if sys.platform == "darwin" else ("g++", *versioned)
+    for cand in candidates:
         path = shutil.which(cand)
         if path:
             return path
@@ -110,13 +113,9 @@ class Settings:
     # Retry interval after a 429 (no quota left / too many concurrent generations), unless the server sends
     # Retry-After. Refused requests cost nothing, so retrying often resumes work as soon as quota frees up.
     llm_retry_429: float = field(default_factory=lambda: _num("LLM_RETRY_429", "5"))
-    # Team limits of the contest API (shown on the team page): tokens per hour and per stage, input and output.
-    # The client paces itself to stay below LLM_LIMIT_MARGIN of the hourly limits and stops at the stage limits.
-    llm_input_per_hour: int = field(default_factory=lambda: _int("LLM_INPUT_PER_HOUR", "500000"))
-    llm_output_per_hour: int = field(default_factory=lambda: _int("LLM_OUTPUT_PER_HOUR", "500000"))
+    # The client stops at the input and output token limits for the contest stage.
     llm_input_per_stage: int = field(default_factory=lambda: _int("LLM_INPUT_PER_STAGE", "2000000"))
     llm_output_per_stage: int = field(default_factory=lambda: _int("LLM_OUTPUT_PER_STAGE", "1000000"))
-    llm_limit_margin: float = field(default_factory=lambda: _num("LLM_LIMIT_MARGIN", "0.9"))
 
     # --- contest client (vendor/client.py, official) ---
     client_py: Path = field(default_factory=lambda: Path(_env("CLIENT_PY", str(ROOT / "vendor" / "client.py"))))
@@ -133,7 +132,7 @@ class Settings:
 
     # --- toolchain ---
     cxx: str = field(default_factory=lambda: _env("CXX", _find_cxx()))
-    cxx_flags: str = field(default_factory=lambda: _env("CXX_FLAGS", "-O2 -std=c++17"))
+    cxx_flags: str = field(default_factory=lambda: _env("CXX_FLAGS", "-std=c++17 -O2 -pipe -fmax-errors=3"))
     python: str = field(default_factory=lambda: _env("SOLUTION_PYTHON", "python3"))
     # Python solutions run with this int<->str digit limit (PYTHONINTMAXSTRDIGITS). Python 3.11+ limits int(str)
     # to 4300 digits by default, but the contest judge runs without that limit (it rejected every such RE), so

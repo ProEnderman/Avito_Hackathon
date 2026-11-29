@@ -55,6 +55,10 @@ SIZES = """   `size` is one of:
    If the input contains several test cases, vary their number too: "large" should sometimes be the
    maximum number of tiny cases and sometimes one case of maximum size (respect limits on the sum of n)."""
 
+INPUT_FORMAT = """Use one input-building function that follows the field and line order in the statement.
+If the format includes case counts or lengths, compute those fields from the data actually emitted.
+Check any aggregate constraints across cases before returning the input."""
+
 
 # --------------------------------------------------------------------------- validator
 
@@ -220,6 +224,7 @@ Write a Python 3 module with two functions:
 once at module level, not inside `gen`.
 
 Every produced input MUST satisfy every constraint and guarantee of the statement, otherwise it is useless.
+{INPUT_FORMAT}
 `import random` at the top.
 """
 
@@ -234,10 +239,18 @@ Fix the module (keep both functions) and answer with the full corrected code in 
 
 # --------------------------------------------------------------------------- targeted analysis
 
+DIVERGENCE = """For an output or crash hypothesis, trace the first concrete divergence from the statement
+under a valid input condition. Identify the branch reached or invariant violated. Discard claims based on
+algebraically equivalent computations."""
+
+RESOURCE_COST = """For a resource hypothesis, estimate both programs' work per case, total work under
+aggregate limits, and peak live memory. Include resident fixed or reused buffers in the peak and account for
+cumulative allocations separately."""
+
 FOCUS = {
     "general": "Compare the implementations and derive valid inputs on which their observable results differ.",
-    "tle": ("Derive a resource-use hypothesis from the two implementations. Estimate the work and choose "
-            "valid input sizes within the byte budget. Refine your estimates using the measured timings."),
+    "tle": ("Derive a resource-use hypothesis from the two implementations. Choose valid sizes within the "
+            "byte budget and refine your estimates using measured timings."),
     "edge": "Derive the boundaries of the input domain from the statement and check the implementations there.",
     "rethink": (
         "All previous hypotheses failed. If an attempt in the history was much heavier than the reference "
@@ -245,7 +258,7 @@ FOCUS = {
         "the wrong solution from scratch, simulate it by hand on small inputs, and find a DIFFERENT "
         "behavioural difference from the reference solution (a wrong answer, a crash or wasted work)."
     ),
-    "deep": "Use the hypothesis IDs in the table above to label your checks.",
+    "deep": "Generate inputs for the single hypothesis in the table above.",
 }
 
 
@@ -266,8 +279,7 @@ def _diff(p: Problem, wrong: Solution) -> str:
     if len(d) > 6000:
         d = d[:6000] + "\n... (diff truncated)"
     return (f"## Where the WRONG solution differs from the reference (unified diff)\n```diff\n{d}\n```\n"
-            "Each hunk is a candidate bug: for each hunk, state the input property under which the two "
-            "versions behave differently, and aim a test at it.\n")
+            "Use a hunk only if you can identify a valid input condition that makes the difference observable.\n")
 
 
 def _similarity(p: Problem, wrong: Solution) -> float:
@@ -291,28 +303,29 @@ def _verdict_note(wa_ok: bool) -> str:
             "is available), so only a RUNTIME ERROR, TIME LIMIT or MEMORY LIMIT counts.\n")
 
 
-ANSWER = """First, list at most 5 concrete suspicious places in the WRONG solution, one short line each, no long
-explanations. Then write a Python 3 function `tests() -> list[str]` returning 5 to 15 concrete VALID inputs,
+ANSWER = f"""First, list at most 5 hypotheses, one short line each. {DIVERGENCE}
+{RESOURCE_COST}
+Then write a Python 3 function `tests() -> list[str]` returning 5 to 15 concrete VALID inputs,
 each one aimed at one of your hypotheses (a short comment above it). Build large inputs with loops, never
 write long literal data. Every input must satisfy all constraints of the statement exactly. Do not repeat
 inputs listed in the previous attempts. Keep the whole answer short.
 """
 
 # A TLE analysis written as prose easily hits the answer length limit before the code: keep it in comments.
-TLE_ANSWER = """Answer with ONLY one ```python code block and no prose outside it: write your analysis as short
-comments. Define `tests() -> list[str]` returning 5 to 15 distinct VALID inputs, the strongest first; give the
+TLE_ANSWER = f"""Answer with ONLY one ```python code block. Put the bottleneck and cost estimates in short
+comments. {RESOURCE_COST}
+Define `tests() -> list[str]` returning 5 to 15 distinct VALID inputs, the strongest first. Give the
 best idea also at about a quarter and a half of the maximum size so the growth of the running time can be
-measured. Above each input put a one-line comment: the bottleneck and the estimated work (not a made-up
-runtime). Build large inputs with loops or joins, never long literals; tests() must finish within a few
+measured. Build large inputs with loops or joins, never long literals. tests() must finish within a few
 seconds. Every input must satisfy all constraints exactly. Do not repeat inputs listed in the previous attempts.
 """
 
 DEEP_ANSWER = """Return only one Python block defining tests() -> list[dict]. Each item has
-"hypothesis_id" (integer from the table), "scale" (one of its cases), "size" (the actual problem
-dimensions as a short string) and "input" (a complete valid input string). Order is arbitrary.
-For time and memory use the same input family at several parameter values. Construct inputs in code.
-Return the inputs you can generate within the stated constraints. After feedback supply only missing
-or corrected items. The harness measures both programs."""
+"hypothesis_id" (the integer ID of the single hypothesis), "scale" (one of its listed cases),
+"size" (the actual problem dimensions as a short string) and "input" (a complete valid input string).
+For time and memory, keep the input shape and bottleneck comparable across scales by varying the size
+parameter that drives the cost. Construct inputs in code, at most one per listed scale within the stated
+constraints. After feedback supply only missing or corrected items. The harness measures both programs."""
 
 
 def targeted(p: Problem, wrong: Solution, focus: str, tle_limit: float, history: str, wa_ok: bool = True,
@@ -326,8 +339,30 @@ def targeted(p: Problem, wrong: Solution, focus: str, tle_limit: float, history:
 {_diff(p, wrong)}{hist}{deep}
 ## Task
 {FOCUS[focus]}
+{INPUT_FORMAT}
 {_py_hint() if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}
 {DEEP_ANSWER if focus == "deep" else TLE_ANSWER if focus == "tle" else ANSWER}"""
+
+
+def round_review(p: Problem, wrong: Solution, previous_focus: str, next_focus: str, observations: str) -> str:
+    return f"""{_statement(p)}
+The problem limits are {p.time_limit:g} s and {p.memory_mb} MiB.
+{_code("Reference (correct) solution", p.correct)}
+{_code("Target solution", wrong)}
+## Round observations
+{observations}
+
+## Review
+Review the unsuccessful `{previous_focus}` round and suggest corrections for the next focus, `{next_focus}`.
+Distinguish invalid, duplicate, or untested attempts from valid tests that actually ran and passed.
+A passed test only speaks to the conditions it exercised. Trace each relevant hypothesis against the code,
+valid input conditions, and recorded outcomes. Drop or revise claims the evidence does not support.
+{DIVERGENCE}
+{RESOURCE_COST}
+Use measured costs when available. State what to change and why in each correction.
+Return ONLY a JSON object with a "corrections" array of zero to two actionable strings, each at most
+280 characters. Return {{"corrections": []}} if no correction is supported. No test data, code, or validator edits.
+"""
 
 
 def targeted_generator(p: Problem, wrong: Solution, tle_limit: float, history: str, wa_ok: bool = True,
@@ -343,6 +378,7 @@ Hand-made tests did not break the wrong solution yet. Write a Python 3 function
 `gen(rng: random.Random, size: str) -> str` that produces random VALID inputs biased towards the
 situations where the WRONG solution behaves differently from the reference one.
 {SIZES}
+{INPUT_FORMAT}
 If your hypothesis is about running time or memory, make most "large" inputs maximum-size worst cases of
 that shape (within the input size limit) rather than uniformly random ones.
 {_py_hint() if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}We will run it thousands of times and compare both solutions, so every call must be fast (well under
@@ -364,9 +400,10 @@ Compare both programs with the statement. Check their answers and their resource
 Return only a JSON object with a "hypotheses" array of 1 to 4 entries, most plausible first.
 Each entry has a "kind" (output for an incorrect answer, crash for an execution error,
 time for CPU consumption, or memory for peak memory) and a "claim" of at most 400 characters.
-State the observable difference and the condition needed to test it. For a resource hypothesis identify
-the size parameter and explain why measured costs should differ. Use only hypotheses supported by the
-given code and statement. Account for earlier measurements. No preamble, code or worked examples.
+State the observable difference and its trigger. {DIVERGENCE}
+{RESOURCE_COST}
+Name the parameter driving each resource estimate. Account for earlier measurements.
+No preamble, code or worked examples.
 {_py_hint() if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}
 """
 
@@ -389,6 +426,7 @@ Write a Python 3 module with two functions:
    wrong solution may differ from the reference is covered completely. Return them in increasing size.
 2. `gen(rng: random.Random, size: str) -> str` — random VALID inputs of the same kind (a fallback).
 {SIZES}
+{INPUT_FORMAT}
 {_py_hint() if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}Every input must satisfy all constraints of the statement. Use only `rng` for randomness. `import random` at the top.
 Reply with exactly ONE ```python block that defines both functions, and write nothing after it: build the inputs
 with loops (itertools.product etc.), never list them literally.

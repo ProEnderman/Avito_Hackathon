@@ -262,8 +262,10 @@ def _has_exited(pid: int) -> bool:
 
 
 def _solution_env() -> dict[str, str]:
-    """clean_env() plus the settings that make local runs behave like the judge's (see py_int_max_str_digits)."""
-    env = clean_env()
+    """The clean child environment with the contest locale and Python digit limit."""
+    env = {**clean_env(), "LANG": "C.UTF-8"}
+    env.pop("LC_ALL", None)
+    env.pop("LC_CTYPE", None)
     if SETTINGS.py_int_max_str_digits != "":
         env["PYTHONINTMAXSTRDIGITS"] = SETTINGS.py_int_max_str_digits
     return env
@@ -355,8 +357,8 @@ class CompileError(RuntimeError):
 
 def base_cxx_flags() -> list[str]:
     flags = shlex.split(SETTINGS.cxx_flags)
-    if not any(f.startswith("-ffp-contract") for f in flags):
-        flags.append("-ffp-contract=off")  # aarch64 GCC fuses a*b+c by default; x86-64 judges (no -mfma) do not
+    if platform.machine().lower() in ("arm64", "aarch64") and not any(f.startswith("-ffp-contract") for f in flags):
+        flags.append("-ffp-contract=off")  # match the x86-64 judge's default on ARM
     if IS_MAC:
         flags.append("-Wl,-stack_size,0x10000000")  # 256 MiB main-thread stack (macOS caps `ulimit -s` at 64 MiB)
     return flags
@@ -388,8 +390,7 @@ def _lock_for(path: Path) -> threading.Lock:
 def executable(sol: Solution) -> list[str]:
     """Command line that runs the solution (compiling C++ once, cached by source and flags)."""
     if sol.lang == "py":
-        # The 4300-digit int <-> str limit is set by the environment (PY_INT_MAX_STR_DIGITS, see _solution_env).
-        return [SETTINGS.python, str(sol.path)]
+        return [SETTINGS.python, "-B", str(sol.path)]
     if sol.lang != "cpp":
         raise ValueError(f"unsupported language: {sol.lang}")
     src = sol.path.read_bytes()
@@ -406,7 +407,7 @@ def executable(sol: Solution) -> list[str]:
                 source = SETTINGS.build_dir / f"{sol.name}-{digest}-{label}.cpp"
                 source.write_bytes(code)
             tmp = binary.with_name(f"{binary.name}.tmp{os.getpid()}-{threading.get_ident()}")
-            res = subprocess.run([SETTINGS.cxx, *flags, "-o", str(tmp), str(source)], capture_output=True, text=True)
+            res = subprocess.run([SETTINGS.cxx, *flags, str(source), "-o", str(tmp)], capture_output=True, text=True)
             if res.returncode == 0:
                 os.replace(tmp, binary)
                 if label != "as-is":

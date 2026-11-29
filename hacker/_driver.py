@@ -39,6 +39,10 @@ class JobTimeout(BaseException):
     """Injected into the worker thread; BaseException so that `except Exception` in helper code does not eat it."""
 
 
+class InputRejected(Exception):
+    """An invalid-input verdict whose reason can be shown without a Python traceback."""
+
+
 def _err(exc):
     tb = traceback.format_exception(type(exc), exc, exc.__traceback__)
     return ("".join(tb[-3:]))[-1500:]
@@ -88,6 +92,8 @@ def _run_jobs(fns, job_seconds, deadline, emit=None, hard_extra=HARD_EXTRA):
                         res = {"ok": fns[k]()}
                     except JobTimeout:
                         res = dict(timeout_res)
+                    except InputRejected as exc:
+                        res = {"error": f"rejected input: {str(exc)[:300]}"}
                     except (RecursionError, MemoryError) as exc:
                         res = {"error": _err(exc), "infra": True}
                     except BaseException as exc:  # noqa: BLE001 - report anything (AssertionError, ...)
@@ -137,9 +143,14 @@ def _load(path):
 
 
 def _validate_one(mod, t):
-    r = mod.validate(t)
-    if r is False or (isinstance(r, str) and r.strip()):
-        raise AssertionError(f"validate() returned {r!r}")
+    try:
+        r = mod.validate(t)
+    except (AssertionError, ValueError) as exc:
+        raise InputRejected(str(exc).strip() or "validator rejected the input") from None
+    if r is False:
+        raise InputRejected("validate() returned False")
+    if isinstance(r, str) and r.strip():
+        raise InputRejected(r.strip())
     return True
 
 

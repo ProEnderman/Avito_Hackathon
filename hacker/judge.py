@@ -233,6 +233,7 @@ class Outcome:
     got: str = ""        # the wrong solution's output (WA only, truncated)
     disputed: str = ""   # set when the model judged the "wrong" output acceptable
     rss: float = 0.0     # peak memory of the wrong solution, MiB (0 = not measured)
+    profile: str = ""   # optional instrumentation feedback, separate from the judgment
 
     @property
     def broken(self) -> bool:

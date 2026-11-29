@@ -15,7 +15,6 @@ LLM_BASE_URL=mock:<dir> replays canned answers from <dir>/[<tag>/]<kind>.md (pip
 """
 from __future__ import annotations
 
-import collections
 import http.client
 import itertools
 import json
@@ -78,7 +77,6 @@ def estimate_prompt_tokens(messages: list[dict]) -> int:
 
 class LLM:
     backoff_scale = 1.0     # multiplies every retry sleep (tests set it to ~0)
-    window_seconds = 3600.0  # the API's hourly limits (tests shorten it)
 
     def __init__(self, log_dir: Path | None = None):
         self.log_dir = log_dir
@@ -97,41 +95,29 @@ class LLM:
         self.disabled: str | None = None
         self.paused_until = 0.0
         self._pause_started = 0.0
-        # Usage accounting against the API's limits: finished requests of the last hour (wall-clock time,
-        # input, output), reservations of requests in flight, and the stage totals (all runs on this machine).
-        self._window: collections.deque = collections.deque()
+        # Count the stage usage of earlier runs and reserve tokens for requests in flight.
         self._res_in = 0
         self._res_out = 0
         self.stage_in = 0
         self.stage_out = 0
-        self._limit_note = 0.0
         if not SETTINGS.llm_base_url.startswith("mock:"):
             self._seed_usage()
 
     def _seed_usage(self) -> None:
-        """Earlier runs count too: read their per-call logs (runs/*/llm/*.json) for the hour and stage totals."""
-        now = time.time()
-        recent = []
+        """Read per-call logs from earlier runs for the stage totals."""
         for f in Path(SETTINGS.runs_dir).glob("*/llm/*.json"):
             try:
                 usage = json.loads(f.read_text(encoding="utf-8")).get("usage") or {}
                 t_in, t_out = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
-                mtime = f.stat().st_mtime
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
             self.stage_in += t_in
             self.stage_out += t_out
-            if mtime > now - self.window_seconds and (t_in or t_out):
-                recent.append((mtime, t_in, t_out))
-        self._window.extend(sorted(recent))
 
     def usage_line(self) -> str:
         with self._lock:
-            h_in, h_out = self._hour_usage(time.time())
-        return (f"[llm] tokens used this stage (logs on this machine): input {self.stage_in:,}/"
-                f"{SETTINGS.llm_input_per_stage:,}, output {self.stage_out:,}/{SETTINGS.llm_output_per_stage:,}; "
-                f"last hour: input {h_in:,}/{SETTINGS.llm_input_per_hour:,}, "
-                f"output {h_out:,}/{SETTINGS.llm_output_per_hour:,}")
+            return (f"[llm] tokens used this stage (logs on this machine): input {self.stage_in:,}/"
+                    f"{SETTINGS.llm_input_per_stage:,}, output {self.stage_out:,}/{SETTINGS.llm_output_per_stage:,}")
 
     @property
     def total_tokens(self) -> int:
@@ -198,14 +184,8 @@ class LLM:
                 "stage_output_used": self.stage_out, "disabled": self.disabled}
 
     # ---------------------------------------------------------------- internal
-    def _hour_usage(self, now: float) -> tuple[int, int]:  # caller holds self._lock
-        while self._window and self._window[0][0] <= now - self.window_seconds:
-            self._window.popleft()
-        return sum(e[1] for e in self._window), sum(e[2] for e in self._window)
-
-    def _admit(self, est_in: int, est_out: int) -> float:
-        """Reserve the request (returns 0), or return how long to wait for the hourly limits. Raises when the
-        run is stopped, or the stage limits / LLM_TOKEN_BUDGET would be exceeded."""
+    def _admit(self, est_in: int, est_out: int) -> None:
+        """Reserve tokens for one request, enforcing the stage and run budgets."""
         with self._lock:
             if self.disabled:
                 raise LLMUnavailable(self.disabled)
@@ -226,42 +206,16 @@ class LLM:
                                      f"{SETTINGS.llm_output_per_stage:,})")
                     print(f"[llm] STOP: {self.disabled}", flush=True)
                 raise LLMUnavailable("stage token limit: the request does not fit")
-            now = time.time()
-            h_in, h_out = self._hour_usage(now)
-            lim_in = SETTINGS.llm_input_per_hour * SETTINGS.llm_limit_margin
-            lim_out = SETTINGS.llm_output_per_hour * SETTINGS.llm_limit_margin
-            over_in = h_in + self._res_in + est_in - lim_in
-            over_out = h_out + self._res_out + est_out - lim_out
-            if (over_in > 0 or over_out > 0) and (self._window or inflight):
-                freed_in = freed_out = 0
-                for t, t_in, t_out in self._window:  # oldest first: when has enough of the hour expired?
-                    freed_in += t_in
-                    freed_out += t_out
-                    if freed_in >= over_in and freed_out >= over_out:
-                        return max(1.0, t + self.window_seconds - now)
-                return 30.0  # requests in flight must finish first
             self._res_in += est_in
             self._res_out += est_out
-            return 0.0
 
     def _release(self, est_in: int, est_out: int, used: tuple[int, int] | None) -> None:
         with self._lock:
             self._res_in -= est_in
             self._res_out -= est_out
             if used is not None:
-                self._window.append((time.time(), used[0], used[1]))
                 self.stage_in += used[0]
                 self.stage_out += used[1]
-
-    def _note_limit(self, wait: float) -> None:
-        now = time.monotonic()
-        with self._lock:
-            if now - self._limit_note < 60:
-                return
-            self._limit_note = now
-            h_in, h_out = self._hour_usage(time.time())
-        print(f"[llm] pacing to the hourly token limits: waiting ~{wait:.0f}s (last hour: input {h_in:,}/"
-              f"{SETTINGS.llm_input_per_hour:,}, output {h_out:,}/{SETTINGS.llm_output_per_hour:,})", flush=True)
 
     def _disable(self, reason: str) -> LLMUnavailable:
         with self._lock:
@@ -320,37 +274,31 @@ class LLM:
         est_out = max_tokens
         while attempt < 6:
             self._wait_if_paused()  # outside the concurrency slot
-            wait = 0.0
             with self._sem:
-                wait = self._admit(est_in, est_out)
-                if not wait:
-                    used = None
-                    try:
-                        http_attempt += 1
-                        self._journal(f"HTTP attempt={http_attempt} {label} timeout={SETTINGS.llm_timeout:g}s", "")
-                        sent_at = time.monotonic()
-                        kind, info = self._post(url, body, headers)
-                        if kind != "ok":
-                            self._journal(f"HTTP failure {label} attempt={http_attempt} "
-                                          f"elapsed={time.monotonic() - sent_at:.1f}s", info["msg"])
-                        if kind == "ok":
-                            usage = info.usage
-                            if usage.get("prompt_tokens") is None and usage.get("completion_tokens") is None:
-                                used = (est_in, est_out)  # unknown usage: assume the reservation was charged
-                            else:
-                                used = (int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
-                            with self._lock:
-                                self.calls += 1
-                                self.prompt_tokens += used[0]
-                                self.completion_tokens += used[1]
-                        elif info.get("charged"):
-                            used = (est_in, est_out)  # usage unknown: the reservation may stay charged
-                    finally:
-                        self._release(est_in, est_out, used)
-            if wait:  # the hourly limits are spent: wait outside the slot, no attempt is used up
-                self._note_limit(wait)
-                time.sleep(min(wait, 30.0))
-                continue
+                self._admit(est_in, est_out)
+                used = None
+                try:
+                    http_attempt += 1
+                    self._journal(f"HTTP attempt={http_attempt} {label} timeout={SETTINGS.llm_timeout:g}s", "")
+                    sent_at = time.monotonic()
+                    kind, info = self._post(url, body, headers)
+                    if kind != "ok":
+                        self._journal(f"HTTP failure {label} attempt={http_attempt} "
+                                      f"elapsed={time.monotonic() - sent_at:.1f}s", info["msg"])
+                    if kind == "ok":
+                        usage = info.usage
+                        if usage.get("prompt_tokens") is None and usage.get("completion_tokens") is None:
+                            used = (est_in, est_out)  # unknown usage: assume the reservation was charged
+                        else:
+                            used = (int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
+                        with self._lock:
+                            self.calls += 1
+                            self.prompt_tokens += used[0]
+                            self.completion_tokens += used[1]
+                    elif info.get("charged"):
+                        used = (est_in, est_out)  # usage unknown: the reservation may stay charged
+                finally:
+                    self._release(est_in, est_out, used)
             if kind == "ok":
                 self._on_success()
                 return info
@@ -488,11 +436,11 @@ def _clean(text: str) -> str:
 
 
 def _blocks(text: str) -> list[tuple[str, str]]:
-    blocks = [(lang.lower(), textwrap.dedent(code)) for lang, code in _FENCE_RE.findall(text)]
-    if not blocks:  # an unclosed final fence
-        m = _OPEN_FENCE_RE.search(text)
-        if m:
-            blocks = [(m.group(1).lower(), textwrap.dedent(m.group(2)))]
+    matches = list(_FENCE_RE.finditer(text))
+    blocks = [(m.group(1).lower(), textwrap.dedent(m.group(2))) for m in matches]
+    m = _OPEN_FENCE_RE.search(text, matches[-1].end() if matches else 0)
+    if m:
+        blocks.append((m.group(1).lower(), textwrap.dedent(m.group(2))))
     return blocks
 
 
@@ -504,20 +452,25 @@ def _compiles(code: str) -> bool:
         return False
 
 
-def extract_python(text: str, required: str | None = None) -> str | None:
+def extract_python(text: str, required: str | None = None, *, require_compilable: bool = False) -> str | None:
     """Pick the python code block that defines `required` (longest compiling block wins); tolerate CRLF,
-    indented or unclosed fences, info strings, and bare code after a prose preamble."""
+    indented or unclosed fences, info strings, and bare code after a prose preamble.
+    Require compilable code when a reply may be cut off mid-module."""
     text = _clean(text)
     cands = [code for lang, code in _blocks(text) if lang in _PY_LANGS]
     if required:
         cands = [c for c in cands if re.search(rf"^\s*def {re.escape(required)}\s*\(", c, re.M)]
     if cands:
         good = [c for c in cands if _compiles(c)]
+        if require_compilable and not good:
+            return None
         return max(good or cands, key=len)
     if required and "```" not in text:
         m = re.search(r"^(import |from |def |class |@|#)", text, re.M)  # drop a prose preamble
         code = text[m.start():] if m else text
-        if re.search(rf"^def {re.escape(required)}\s*\(", code, re.M):
+        if re.search(rf"^def {re.escape(required)}\s*\(", code, re.M) and (
+            not require_compilable or _compiles(code)
+        ):
             return code
     return None
 

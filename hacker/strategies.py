@@ -14,6 +14,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, fields
+from functools import partial
 from pathlib import Path
 from typing import Callable
 
@@ -137,8 +138,9 @@ SLOW_MAX_MEASURES = 12  # per wrong solution and run
 def _why(err: str) -> str:
     """A short category of a rejection for the console (no test contents)."""
     for key, label in (("cut off", "answer cut off"), ("testing system accepts at most", "test too large"),
+                       ("invalid input", "invalid inputs"),
                        ("timed out", "too slow"), ("time limit", "too slow"), ("Traceback", "python error"),
-                       ("Error", "python error"), ("invalid input", "invalid inputs"), ("already tried", "old tests"),
+                       ("Error", "python error"), ("already tried", "old tests"),
                        ("no ```python", "no code block"), ("returned no", "no tests")):
         if key in err:
             return label
@@ -483,9 +485,11 @@ class Context:
         cache: bool = False,
         cache_check: Callable[[Path], str | None] | None = None,
         max_tokens: int | None = None,
+        raise_on_llm_error: bool = False,
     ) -> Path | None:
         """Ask Qwen for code defining `required`; run `check` on it; feed errors back up to N times.
-        With cache=True a verified module is stored in out/<pid>/assets and reused by later runs."""
+        With cache=True a verified module is stored in out/<pid>/assets and reused by later runs.
+        Raise model errors when the caller needs to distinguish them from exhausted repair attempts."""
         cached = self._asset_cache(kind, prompt) if cache else None
         if cached is not None and cached.exists() and not self.fresh_assets:
             try:
@@ -496,10 +500,10 @@ class Context:
                 self.event("asset_cached", kind=kind, path=str(cached))
                 return cached
             self.event("asset_cache_stale", kind=kind, error=err[:300])
-        # Input tokens are the scarce resource (hourly limit): a retry re-sends the prompt plus a short feedback
-        # section, never the previous answer (the model writes the code again: output, not input). Only a probe
-        # question ("are these inputs really valid?") shows the previous code, because the answer may be "unchanged".
+        # A retry re-sends the prompt with short feedback to save input tokens. A validator probe also sends
+        # the previous code because the model may answer "unchanged".
         feedback = ""
+        compact_retry = False
         fallback: Path | None = None  # passed every mandatory check; only a probe question was left open
 
         def keep_fallback() -> Path | None:
@@ -514,45 +518,61 @@ class Context:
         for attempt in range(SETTINGS.repair_attempts + 1):
             if STOP.is_set():
                 return keep_fallback()
+            messages = prompts.msgs(prompt + feedback)
+            attempt_cap = max_tokens
+            if compact_retry:
+                messages[0]["content"] += (
+                    f" For this retry, return only one complete, compact ```python block defining `{required}`. "
+                    "Start with the code block and use loops for bulky data. "
+                    "This format overrides any request to provide prose or reasoning in the answer."
+                )
+                attempt_cap = max(max_tokens or SETTINGS.llm_max_tokens, SETTINGS.llm_long_max_tokens)
             try:
-                text = self.llm.chat(prompts.msgs(prompt + feedback), kind=kind, tag=self.p.id,
-                                     temperature=temperature, max_tokens=max_tokens)
+                text = self.llm.chat(messages, kind=kind, tag=self.p.id, temperature=temperature,
+                                     max_tokens=attempt_cap)
             except LLMError as exc:
                 self.event("llm_error", kind=kind, error=str(exc)[:500])
                 self.log(f"LLM error ({kind}): {exc}")
+                if raise_on_llm_error:
+                    raise
                 return keep_fallback()
-            code = extract_python(text, required)
-            if code is None and getattr(text, "truncated", False):
-                err = "answer cut off at max_tokens"
-                # Keep the reasoning before the code (e.g. the hypotheses): the retry should build on it.
-                # The conclusions (e.g. the computed input budget) come at the end of the reasoning: keep the tail.
-                prose = str(text).split("```", 1)[0].strip()
-                prose = prose if len(prose) <= 1500 else "... " + prose[-1500:]
-                feedback = ("\n\n## Your previous answer was cut off at the length limit\n"
-                            + (f"Its reasoning, build on it:\n{prose}\n\n" if prose else "")
-                            + f"Answer again with ONLY the complete ```python block defining `{required}`, no "
-                              "explanations, compact code (build large inputs with loops).\n")
+            if STOP.is_set():
+                return keep_fallback()
+            truncated = getattr(text, "truncated", False)
+            code = extract_python(text, required, require_compilable=truncated)
+            if code is None:
+                err = "answer cut off at max_tokens" if truncated else (
+                    f"no ```python block defining `{required}(...)` found in your answer"
+                )
             else:
-                if code is None:
-                    err = f"no ```python block defining `{required}(...)` found in your answer"
+                path = write_module(self.work / f"{kind}-{attempt}.py", code)
+                try:
+                    err = check(path)
+                except HelperInfraError as exc:
+                    self.event("validator_failed", kind=kind, error=str(exc)[:1500])
+                    self.log(f"{kind}: cannot be checked, the validator fails: {str(exc)[:200]}")
+                    return None
+                except ScriptError as exc:
+                    err = str(exc)
+                if err is None:
+                    self.event("asset_ok", kind=kind, attempt=attempt)
+                    if cached is not None:
+                        cached.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(path, cached)
+                    return path
+                if isinstance(err, SoftError):
+                    fallback = path
+            if truncated and not isinstance(err, SoftError):
+                compact_retry = True
+                feedback = "\n\n## Your previous answer was cut off at the length limit\n"
+                if code is not None:
+                    feedback += f"The code failed this check: {_cap(err, 500)}\n"
                 else:
-                    path = write_module(self.work / f"{kind}-{attempt}.py", code)
-                    try:
-                        err = check(path)
-                    except HelperInfraError as exc:
-                        self.event("validator_failed", kind=kind, error=str(exc)[:1500])
-                        self.log(f"{kind}: cannot be checked, the validator fails: {str(exc)[:200]}")
-                        return None
-                    except ScriptError as exc:
-                        err = str(exc)
-                    if err is None:
-                        self.event("asset_ok", kind=kind, attempt=attempt)
-                        if cached is not None:
-                            cached.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.copyfile(path, cached)
-                        return path
-                    if isinstance(err, SoftError):
-                        fallback = path
+                    # Keep the tail of the reasoning, where conclusions usually appear.
+                    prose = str(text).split("```", 1)[0].strip()
+                    if prose:
+                        feedback += f"Build on the previous reasoning: {prose[-700:]}\n"
+            else:
                 ask = fix(_cap(err, 2500))
                 if isinstance(err, SoftError) and code:
                     feedback = f"\n\n## Your previous answer\n```python\n{code}\n```\n\n{ask}\n"
@@ -583,13 +603,19 @@ class Context:
             return default
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            return {"round": int(data["round"]), "history": list(data["history"]), "tried": list(data["tried"])}
+            saved = {"round": int(data["round"]), "history": list(data["history"]), "tried": list(data["tried"])}
+            if isinstance(data.get("pending_deep"), dict):
+                saved["pending_deep"] = data["pending_deep"]
+            return saved
         except (OSError, ValueError, KeyError, TypeError):
             return default
 
-    def save_history(self, name: str, rnd: int, history: list[str], tried: list[str]) -> None:
-        atomic_write(self._history_path(name), json.dumps(
-            {"round": rnd, "history": history[-40:], "tried": tried[-2000:]}, ensure_ascii=False, indent=1))
+    def save_history(self, name: str, rnd: int, history: list[str], tried: list[str], *,
+                     pending_deep: dict | None = None) -> None:
+        saved = {"round": rnd, "history": history[-40:], "tried": tried[-2000:]}
+        if pending_deep is not None:
+            saved["pending_deep"] = pending_deep
+        atomic_write(self._history_path(name), json.dumps(saved, ensure_ascii=False, indent=1))
 
 
 def _cap(err: str, limit: int = 4000) -> str:
@@ -916,7 +942,7 @@ def build_checker(ctx: Context) -> None:
 def long_tokens() -> int:
     """max_tokens for answers that are long by nature (tests, enumerators, biased generators): targeted answers
     carry an analysis plus code, at 4000 tokens they were often cut off before the code, and the retry re-sends
-    the whole prompt (input tokens are the scarce hourly resource, output tokens are plentiful)."""
+    the whole prompt."""
     return max(SETTINGS.llm_max_tokens, SETTINGS.llm_long_max_tokens)
 
 
@@ -955,10 +981,11 @@ def build_generator(ctx: Context, focus: str, kind: str, prompt: str | None = No
 
 SIZE_SCHEDULE = ["tiny", "tiny", "small", "tiny", "small", "small", "medium", "small", "medium", "large"]
 BATCH = {"tiny": 48, "small": 48, "medium": 12, "large": 3}
+DUPLICATE_BATCH_LIMIT = 8
 
 
-def _test_stream(gen: Path, with_enum: bool, deadline: float, enum_limit: int = 3000):
-    """Yields (size, tests, error). A failing size is dropped; the stream continues with the others."""
+def _test_stream(gen: Path, with_enum: bool, deadline: float, enum_limit: int, inactive: set[str]):
+    """Yield (size, tests, error), skipping sizes dropped by generation or judging."""
     if with_enum:
         left = deadline - time.monotonic()
         try:
@@ -970,11 +997,11 @@ def _test_stream(gen: Path, with_enum: bool, deadline: float, enum_limit: int = 
         for k in range(0, len(enum), 64):
             yield "enum", enum[k:k + 64], ""
     seeds = itertools.count(random.SystemRandom().randrange(1, 10 ** 9))  # new inputs on every run
-    dead: set[str] = set()
+    sizes = set(SIZE_SCHEDULE)
     for size in itertools.cycle(SIZE_SCHEDULE):
-        if dead >= set(SIZE_SCHEDULE):
+        if inactive >= sizes:
             return
-        if size in dead:
+        if size in inactive:
             continue
         left = deadline - time.monotonic()
         if left <= 0:
@@ -983,13 +1010,13 @@ def _test_stream(gen: Path, with_enum: bool, deadline: float, enum_limit: int = 
         try:
             items = call(gen, "gen", {"jobs": jobs}, budget=max(5.0, min(180.0, left)))
         except ScriptError as exc:
-            dead.add(size)
+            inactive.add(size)
             yield size, [], f"generator failed for size {size}: {exc}"
             continue
         tests = [it.value for it in items if isinstance(it.value, str)]
         errs = [it.error for it in items if it.error]
         if errs and not tests:
-            dead.add(size)
+            inactive.add(size)
         yield size, tests, (f"{len(errs)} of {len(items)} jobs failed: {errs[0]}" if errs else "")
 
 
@@ -997,16 +1024,19 @@ def stress(ctx: Context, gen: Path | None, label: str, seconds: float,
            targets: list[Solution] | None = None, with_enum: bool = True, enum_limit: int = 3000) -> dict:
     """Random/exhaustive inputs from `gen`; compare every remaining wrong solution with the reference."""
     stats = {"tests": 0, "invalid": 0, "unverifiable": 0, "ref_failed": 0, "batches": 0, "dupes": 0,
-             "gen_errors": 0, "errors": 0, "seconds": 0.0, "stop": "", "enum": 0}
+             "gen_errors": 0, "errors": 0, "seconds": 0.0, "stop": "", "enum": 0,
+             "duplicate_only_batches": 0, "saturated_sizes": []}
     if gen is None:
         stats["stop"] = "no generator"
         return stats
     t0 = time.monotonic()
     deadline = t0 + seconds
-    seen: set[str] = set()
+    seen: dict[str, bool] = {}  # fingerprint -> passed validation
+    inactive: set[str] = set()
+    duplicate_streaks: dict[str, int] = {}
     pool = ThreadPoolExecutor(max_workers=SETTINGS.workers)
     try:
-        for size, batch, gen_err in _test_stream(gen, with_enum, deadline, enum_limit):
+        for size, batch, gen_err in _test_stream(gen, with_enum, deadline, enum_limit, inactive):
             if gen_err:
                 stats["gen_errors"] += 1
                 ctx.event("gen_error", label=label, size=size, error=gen_err[:600])
@@ -1021,25 +1051,42 @@ def stress(ctx: Context, gen: Path | None, label: str, seconds: float,
             if time.monotonic() > deadline:
                 stats["stop"] = "time"
                 break
-            fresh = []
+            fresh = {}
+            only_valid_duplicates = bool(batch) and not gen_err
             for t in batch:
                 h = sha1(t)
                 if h in seen:
                     stats["dupes"] += 1
+                    only_valid_duplicates = only_valid_duplicates and seen[h]
                 else:
-                    seen.add(h)
-                    fresh.append(t)
+                    seen[h] = False
+                    fresh[h] = t
+                    only_valid_duplicates = False
+            if size != "enum":
+                if only_valid_duplicates:
+                    stats["duplicate_only_batches"] += 1
+                    streak = duplicate_streaks.get(size, 0) + 1
+                    duplicate_streaks[size] = streak
+                    if streak >= DUPLICATE_BATCH_LIMIT:
+                        inactive.add(size)
+                        stats["saturated_sizes"].append(size)
+                        ctx.event("stress_size_saturated", label=label, size=size, consecutive_batches=streak)
+                else:
+                    duplicate_streaks.pop(size, None)
             if not fresh:
                 continue
             if size == "enum":
                 stats["enum"] += len(fresh)
             try:
-                _stress_batch(ctx, pool, fresh, alive, label, size, stats)
+                _stress_batch(ctx, pool, fresh, alive, label, size, stats, seen)
             except Exception as exc:  # noqa: BLE001 - one bad batch must not end the stress
                 stats["errors"] += 1
                 ctx.event("stress_error", label=label, size=size, error=repr(exc)[:600])
         else:
-            stats["stop"] = "time" if time.monotonic() > deadline else "generator exhausted"
+            if set(stats["saturated_sizes"]).issuperset(SIZE_SCHEDULE):
+                stats["stop"] = "duplicate saturation"
+            else:
+                stats["stop"] = "time" if time.monotonic() > deadline else "generator exhausted"
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     stats["seconds"] = round(time.monotonic() - t0, 1)
@@ -1048,12 +1095,13 @@ def stress(ctx: Context, gen: Path | None, label: str, seconds: float,
     return stats
 
 
-def _stress_batch(ctx: Context, pool: ThreadPoolExecutor, batch: list[str], alive: list[Solution],
-                  label: str, size: str, stats: dict) -> None:
-    verdicts = ctx.judge.validate(batch)
+def _stress_batch(ctx: Context, pool: ThreadPoolExecutor, batch: dict[str, str], alive: list[Solution],
+                  label: str, size: str, stats: dict, seen: dict[str, bool]) -> None:
+    verdicts = ctx.judge.validate(list(batch.values()))
     valid = []
-    for t, v in zip(batch, verdicts):
+    for (h, t), v in zip(batch.items(), verdicts):
         if v is None:
+            seen[h] = True
             valid.append(t)
         elif validator_failed(v):
             stats["unverifiable"] += 1
@@ -1159,6 +1207,8 @@ def _history_line(i: int, test: str, o: Outcome, has_validator: bool, ref: RunRe
                   limit: float = 0.0, base: tuple[float, float] = (0.0, 0.0), input_limit: int | None = None) -> str:
     if o.status == "PASSED":
         res = f"did NOT break it ({o.detail}; {_resources(o, ref, limit, base, len(test.encode()), input_limit)})"
+        if o.profile:
+            res += f" {o.profile}"
     elif o.status == "INVALID":
         res = f"INVALID input: {o.detail[:300]}"
     elif o.status == "UNVERIFIABLE":
@@ -1181,8 +1231,10 @@ EXTRA_FOCUSES = ("exhaustive", "deep")  # for stubborn pairs: `run --focus exhau
 
 
 def _deep_plan(reply: str) -> list[dict[str, str]]:
-    data = extract_json(reply) or {}
-    rows = data.get("hypotheses")
+    return _validate_deep_plan((extract_json(reply) or {}).get("hypotheses"))
+
+
+def _validate_deep_plan(rows) -> list[dict[str, str]]:
     if not isinstance(rows, list) or not 1 <= len(rows) <= 4:
         raise ValueError("Return 1 to 4 hypotheses in the JSON hypotheses array.")
     plan = []
@@ -1200,18 +1252,56 @@ def _case_sizes(kind: str) -> tuple[str, ...]:
     return ("small", "intermediate", "large") if kind in ("time", "memory") else ("single",)
 
 
-def _deep_round(ctx, wrong, plan, rnd, hist, history, tried, tried_set, temperature):
-    """Judge each usable input as soon as its batch arrives; coverage only guides subsequent requests."""
+def _restore_deep(data: dict | None) -> tuple[
+    list[dict[str, str]], dict[tuple[int, str], str], dict[str, dict]
+] | None:
+    if data is None:
+        return None
+    try:
+        plan = _validate_deep_plan(data.get("plan"))
+    except ValueError:
+        return None
+    covered = {}
+    rows = data.get("covered")
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 3:
+                continue
+            index, scale, digest = row
+            if (type(index) is int and 1 <= index <= len(plan) and scale in _case_sizes(plan[index - 1]["kind"])
+                    and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{40}", digest)):
+                covered[index, scale] = digest
+    measurements = {}
+    raw_measurements = data.get("measurements")
+    if isinstance(raw_measurements, dict):
+        keys = {"status", "verdict", "cpu", "memory_mb", "reference_cpu", "reference_memory_mb"}
+        measurements = {
+            digest: metrics for digest, metrics in raw_measurements.items()
+            if isinstance(metrics, dict) and keys <= metrics.keys() and metrics["status"] in ("PASSED", "BROKEN")
+        }
+    return plan, covered, measurements
+
+
+def _deep_round(ctx, wrong, plan, rnd, history, tried, tried_set, temperature, covered, outcomes):
+    """Generate tests for one hypothesis at a time and checkpoint each judged batch."""
     table = [{**row, "hypothesis_id": i, "cases": _case_sizes(row["kind"])}
              for i, row in enumerate(plan, 1)]
     expected = {(row["hypothesis_id"], scale) for row in table for scale in row["cases"]}
-    covered = {}
-    outcomes = {}
     rejected = {}
     sibling_inputs = {}
     feedback = ""
 
-    def check(path):
+    def checkpoint():
+        kept_digests = set(tried[-2000:])
+        ctx.save_history(wrong.name, rnd, history, tried, pending_deep={
+            "plan": plan, "covered": [[i, scale, digest] for (i, scale), digest in covered.items()],
+            "measurements": {
+                digest: metrics for digest, metrics in outcomes.items()
+                if digest in kept_digests and metrics["status"] in ("PASSED", "BROKEN")
+            },
+        })
+
+    def check(path, hypothesis, requested):
         nonlocal feedback
         items = call(path, "tests", {"tagged": True}, budget=120)
         batch = {}
@@ -1224,7 +1314,7 @@ def _deep_round(ctx, wrong, plan, rnd, hist, history, tried, tried_set, temperat
                 continue
             slot = (row.get("hypothesis_id"), row.get("scale"))
             labels = batch.setdefault(test, [])
-            if slot in expected:
+            if slot in requested:
                 labels.append((slot, str(row.get("size", ""))[:100]))
             else:
                 issues.append(f"Item {position}: no matching hypothesis ID and scale; input checked independently.")
@@ -1247,12 +1337,14 @@ def _deep_round(ctx, wrong, plan, rnd, hist, history, tried, tried_set, temperat
             if STOP.is_set() or wrong not in ctx.remaining():
                 break
             key = sha1(t)
+            outcome = ctx.try_break(wrong, t, f"targeted-deep-r{rnd}", already_valid=True)
             tried_set.add(key)
             tried.append(key)
-            outcome = ctx.try_break(wrong, t, f"targeted-deep-r{rnd}", already_valid=True)
             ref = ctx.judge.expected(t) if outcome.status == "PASSED" or outcome.broken else None
             metrics = dict(status=outcome.status, verdict=outcome.verdict, cpu=outcome.cpu, memory_mb=outcome.rss,
                            reference_cpu=ref.cpu if ref else None, reference_memory_mb=ref.max_rss_mb if ref else None)
+            if outcome.profile:
+                metrics["profile"] = outcome.profile
             outcomes[key] = metrics
             sibling_inputs[key] = t
             history.append(_history_line(len(history) + 1, t, outcome, ctx.judge.validator is not None, ref,
@@ -1278,22 +1370,43 @@ def _deep_round(ctx, wrong, plan, rnd, hist, history, tried, tried_set, temperat
                                f"{metrics['verdict'] or metrics['status']}, CPU {metrics['cpu']} vs "
                                f"{metrics['reference_cpu']} s, RSS {metrics['memory_mb']} vs "
                                f"{metrics['reference_memory_mb']} MiB.")
+                if metrics.get("profile"):
+                    measurement += f" {metrics['profile']}"
                 history.append(f"- {plan[i - 1]['claim']} — {measurement}")
                 observations.append(measurement)
-        missing = sorted(expected - covered.keys())
+        missing = sorted(requested - covered.keys())
         feedback = (f"{len(items)} items received, {len(fresh)} fresh inputs considered, "
                     f"{len(outcomes)} distinct inputs executed this round. Missing checks: "
                     + ", ".join(f"H{i} {scale}" for i, scale in missing)
                     + ". Return only those missing checks. " + " ".join(issues[:8] + observations))
-        ctx.event("deep_batch", wrong=wrong.name, round=rnd, missing=missing, feedback=feedback)
+        checkpoint()
+        ctx.event("deep_batch", wrong=wrong.name, round=rnd, hypothesis=hypothesis, missing=missing, feedback=feedback)
         if STOP.is_set() or wrong not in ctx.remaining() or not missing:
             return None
         return feedback
 
-    prompt = prompts.targeted(ctx.p, wrong, "deep", ctx.judge.tle_limit(wrong.name), hist, ctx.judge.wa_trusted,
-                              input_bytes=ctx.judge.max_input(), analysis=json.dumps(table, ensure_ascii=False))
-    ctx.ask_code(f"tests-{wrong.name}-r{rnd}-deep", prompt, "tests", check, prompts.tests_fix,
-                 temperature=temperature, max_tokens=long_tokens())
+    checkpoint()
+    for row in table:
+        if STOP.is_set() or wrong not in ctx.remaining():
+            break
+        hypothesis = row["hypothesis_id"]
+        cases = [scale for scale in row["cases"] if (hypothesis, scale) not in covered]
+        if not cases:
+            continue
+        requested = {(hypothesis, scale) for scale in cases}
+        payload = [{**row, "cases": cases}]
+        feedback = ""
+        hist = "\n".join(history[-15:])
+        prompt = prompts.targeted(ctx.p, wrong, "deep", ctx.judge.tle_limit(wrong.name), hist, ctx.judge.wa_trusted,
+                                  input_bytes=ctx.judge.max_input(), analysis=json.dumps(payload, ensure_ascii=False))
+        try:
+            ctx.ask_code(f"tests-{wrong.name}-r{rnd}-deep-h{hypothesis}", prompt, "tests",
+                         partial(check, hypothesis=hypothesis, requested=requested), prompts.tests_fix,
+                         temperature=temperature, max_tokens=long_tokens(), raise_on_llm_error=True)
+        except LLMError:
+            return False
+        if feedback:
+            history.append(feedback)
     if wrong in ctx.remaining() and not STOP.is_set():
         for t in dispute_validator(ctx, wrong, list(rejected.items())):
             ctx.try_break(wrong, t, f"targeted-deep-r{rnd}-disputed")
@@ -1303,9 +1416,11 @@ def _deep_round(ctx, wrong, plan, rnd, hist, history, tried, tried_set, temperat
                 if STOP.is_set() or other not in ctx.remaining():
                     break
                 ctx.try_break(other, t, f"targeted-deep-r{rnd}(for {wrong.name})", already_valid=True)
-    if feedback:
-        history.append(feedback)
+    if STOP.is_set() and expected - covered.keys() and wrong in ctx.remaining():
+        checkpoint()
+        return False
     ctx.save_history(wrong.name, rnd + 1, history, tried)
+    return True
 
 
 def _replay_siblings(ctx: Context, wrong: Solution) -> None:
@@ -1318,6 +1433,42 @@ def _replay_siblings(ctx: Context, wrong: Solution) -> None:
             ctx.try_break(wrong, path.read_text(encoding="utf-8"), f"sibling-test-of-{name}")
 
 
+def _review_round(ctx: Context, wrong: Solution, rnd: int, previous_focus: str, next_focus: str,
+                  observations: list[str]) -> list[str]:
+    prompt = prompts.round_review(ctx.p, wrong, previous_focus, next_focus, "\n".join(observations[-15:]))
+    try:
+        reply = ctx.llm.chat(prompts.msgs(prompt), kind=f"review-{wrong.name}-r{rnd}", tag=ctx.p.id,
+                             temperature=0.2, max_tokens=600)
+    except LLMError as exc:
+        ctx.event("round_review_error", wrong=wrong.name, round=rnd, error=str(exc)[:300])
+        return []
+    advice = (extract_json(reply) or {}).get("corrections")
+    if not isinstance(advice, list):
+        ctx.event("round_review_invalid", wrong=wrong.name, round=rnd)
+        return []
+    corrections = []
+    for item in advice[:2]:
+        if not isinstance(item, str):
+            continue
+        text = " ".join(item.split())
+        if not 0 < len(text) <= 280 or text in corrections:
+            continue
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            continue
+        corrections.append(text)
+    ctx.event("round_review", wrong=wrong.name, round=rnd, next_focus=next_focus, corrections=corrections)
+    return corrections
+
+
+def _stress_round_summary(stats: dict) -> str:
+    return (f"{stats['tests'] - stats['ref_failed']} inputs reached the target, {stats['invalid']} were invalid, "
+            f"{stats['unverifiable']} could not be validated, {stats['ref_failed']} failed the reference, "
+            f"{stats['dupes']} were duplicates, and {stats['gen_errors']} batches had generator errors. "
+            f"The search stopped on {stats['stop']}.")
+
+
 def targeted(ctx: Context, wrong: Solution) -> None:
     """Per wrong solution: Qwen reads both codes, states hypotheses, writes tests; failures feed back.
     Rounds and their history persist in out/<pid>/history, so a re-run continues instead of restarting."""
@@ -1327,12 +1478,29 @@ def targeted(ctx: Context, wrong: Solution) -> None:
     tried: list[str] = saved["tried"]
     tried_set = set(tried) | ctx.rejected.get(wrong.name, set())  # tests the official judge did not accept
     start = saved["round"]
+    pending_deep = _restore_deep(saved.get("pending_deep"))
     custom = [f.strip() for f in SETTINGS.focus_order.split(",") if f.strip()]
+    previous_focus = None
+    observation_start = len(history)
     for rnd in range(start, start + SETTINGS.analysis_rounds):
         if STOP.is_set() or wrong not in ctx.remaining():
             return
         maybe_repair_validator(ctx)
+        if STOP.is_set() or wrong not in ctx.remaining():
+            return
         focus = custom[(rnd - start) % len(custom)] if custom else FOCUS_ORDER[rnd % len(FOCUS_ORDER)]
+        resumed = pending_deep if rnd == start else None
+        if resumed:
+            focus = "deep"
+        if previous_focus is not None and observation_start < len(history):
+            corrections = _review_round(ctx, wrong, rnd - 1, previous_focus, focus, history[observation_start:])
+            if corrections:
+                history.extend(f"- Review after round {rnd - 1} for {focus}. {text}" for text in corrections)
+                ctx.save_history(wrong.name, rnd, history, tried)
+            if STOP.is_set() or wrong not in ctx.remaining():
+                return
+        observation_start = len(history)
+        previous_focus = focus
         hist = "\n".join(history[-15:])
         temp = min(0.9, 0.3 + 0.1 * rnd)
         wa_ok = ctx.judge.wa_trusted
@@ -1347,31 +1515,44 @@ def targeted(ctx: Context, wrong: Solution) -> None:
                 st = stress(ctx, gen, f"targeted-enum-r{rnd}", SETTINGS.stress_seconds * 2, targets=[wrong],
                             with_enum=True, enum_limit=20000)
                 if wrong in ctx.remaining():
-                    history.append(f"- round {rnd}: {st['enum']} enumerated small inputs plus random ones "
-                                   f"({st['tests']} valid tests in all, stopped: {st['stop']}) did not break it")
+                    history.append(f"- In round {rnd}, enumerate_small produced {st['enum']} unique candidates "
+                                   f"before validation. {_stress_round_summary(st)}")
             ctx.save_history(wrong.name, rnd + 1, history, tried)
             continue
         plan = []
         if focus == "deep":
-            prompt = prompts.deep_analysis(ctx.p, wrong, ctx.judge.tle_limit(wrong.name), hist, wa_ok,
-                                           input_bytes=ctx.judge.max_input())
-            feedback = ""
-            for _ in range(2):
-                try:
-                    reply = ctx.llm.chat(prompts.msgs(prompt + feedback), kind=f"analysis-{wrong.name}-r{rnd}",
-                                         tag=ctx.p.id, temperature=temp, max_tokens=max(6000, SETTINGS.llm_max_tokens))
-                    plan = _deep_plan(reply)
-                except ValueError as exc:
-                    feedback = f"\nThe previous response did not meet the format. {exc}"
-                    ctx.event("invalid_deep_plan", wrong=wrong.name, round=rnd, error=str(exc))
-                    continue
-                except LLMError as exc:
-                    ctx.event("llm_error", kind="analysis", error=str(exc)[:300])
-                break
+            covered = {}
+            outcomes = {}
+            if resumed:
+                plan, covered, outcomes = resumed
+                ctx.event("deep_resumed", wrong=wrong.name, round=rnd, covered=len(covered))
+            else:
+                prompt = prompts.deep_analysis(ctx.p, wrong, ctx.judge.tle_limit(wrong.name), hist, wa_ok,
+                                               input_bytes=ctx.judge.max_input())
+                feedback = ""
+                for _ in range(2):
+                    if STOP.is_set():
+                        return
+                    try:
+                        reply = ctx.llm.chat(prompts.msgs(prompt + feedback), kind=f"analysis-{wrong.name}-r{rnd}",
+                                             tag=ctx.p.id, temperature=temp, max_tokens=max(6000, SETTINGS.llm_max_tokens))
+                        plan = _deep_plan(reply)
+                    except ValueError as exc:
+                        feedback = f"\nThe previous response did not meet the format. {exc}"
+                        ctx.event("invalid_deep_plan", wrong=wrong.name, round=rnd, error=str(exc))
+                        continue
+                    except LLMError as exc:
+                        ctx.event("llm_error", kind="analysis", error=str(exc)[:300])
+                        return
+                    break
+                if plan:
+                    ctx.event("deep_plan", wrong=wrong.name, round=rnd, hypotheses=plan)
             if plan:
-                ctx.event("deep_plan", wrong=wrong.name, round=rnd, hypotheses=plan)
-                _deep_round(ctx, wrong, plan, rnd, hist, history, tried, tried_set, temp)
+                if not _deep_round(ctx, wrong, plan, rnd, history, tried, tried_set, temp, covered, outcomes):
+                    return
                 continue
+            if STOP.is_set():
+                return
         if focus == "gen":
             prompt = prompts.targeted_generator(ctx.p, wrong, ctx.judge.tle_limit(wrong.name), hist, wa_ok,
                                                 input_bytes=ctx.judge.max_input())
@@ -1382,21 +1563,23 @@ def targeted(ctx: Context, wrong: Solution) -> None:
                 st = stress(ctx, gen, f"targeted-gen-r{rnd}", SETTINGS.stress_seconds / 2, targets=[wrong],
                             with_enum=False)
                 if wrong in ctx.remaining():
-                    history.append(f"- round {rnd}: a biased random generator produced {st['tests']} valid tests "
-                                   f"in {st['seconds']}s without breaking it (stopped: {st['stop']})")
+                    history.append(f"- Round {rnd} tested a biased random generator. {_stress_round_summary(st)}")
             ctx.save_history(wrong.name, rnd + 1, history, tried)
             continue
 
         produced: list[str] = []
         rejected: list[tuple[str, str]] = []
         all_rejected: dict[str, str] = {}  # over every attempt of this round: candidates for a validator dispute
+        duplicates = 0
 
         def check(path: Path) -> str | None:
+            nonlocal duplicates
             items = call(path, "tests", budget=120)
             tests = [it.value for it in items if isinstance(it.value, str) and it.value.strip()]
             if not tests:
                 return "tests() returned no inputs"
             fresh = [t for t in dict.fromkeys(tests) if sha1(t) not in tried_set]
+            duplicates += len(tests) - len(fresh)
             if not fresh:
                 return "all these inputs were already tried in previous rounds; write NEW tests for other hypotheses"
             verdicts = ctx.judge.validate(fresh)
@@ -1424,6 +1607,8 @@ def targeted(ctx: Context, wrong: Solution) -> None:
                                              input_bytes=ctx.judge.max_input()),
                             "tests", check, prompts.tests_fix, temperature=temp,
                             max_tokens=long_tokens())
+        if duplicates:
+            history.append(f"- Round {rnd} skipped {duplicates} repeated input entries in the model replies.")
         for t, v in rejected[:3]:
             history.append(f"- INVALID input `{_head(t, 100)}`: {v.strip()[-160:]}")
         for test in dispute_validator(ctx, wrong, list(all_rejected.items())):
