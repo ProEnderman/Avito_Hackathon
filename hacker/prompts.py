@@ -32,7 +32,8 @@ def _limits(p: Problem, tle_limit: float, input_bytes: int | None = None) -> str
     size = (f" The whole input file must not exceed {cap} bytes (larger files are rejected): count the bytes of "
             "every large input you build (each line also costs its newline).")
     return (f"Limits: time {p.time_limit:g} s CPU per test, memory {p.memory_mb} MiB. "
-            f"A test counts as TLE when the solution needs more than {tle_limit:g} s.{size}\n")
+            f"A test counts as TLE when the solution needs more than {tle_limit:g} s and as MLE when its peak "
+            f"memory exceeds {p.memory_mb} MiB.{size}\n")
 
 
 def _int_limit_active() -> bool:
@@ -133,16 +134,34 @@ def validator_dispute(cases: list[tuple[str, str]]) -> str:
     shown = "\n---\n".join(
         f"input of {len(t.encode())} bytes, {t.count(chr(10))} lines; its beginning:\n{t[:300]}\n"
         f"your validator: {err.strip()[-300:]}" for t, err in cases[:5])
-    return f"""Your validator REJECTS these inputs, but the reference solution handles each of them without error:
+    return f"""Your validator REJECTS these inputs. Check whether each rejection is justified by the statement:
 {shown}
 
-An input is invalid only if it breaks a constraint or guarantee that the statement states for the INPUT
-(format, ranges, counts, the total input size, explicit guarantees). Limits on the total size of the input
-(bytes, lines, the sum of n) are real constraints: keep them. Inputs for which the statement prescribes a
-special output (contradictory or inconsistent data, "impossible", -1, NO) are VALID.
+An input is invalid if it breaks any constraint or guarantee that the statement states for the INPUT: format,
+TYPES (if the statement says integers, a token like 1.5 or 1e3 is invalid: never turn an int check into a
+float one), ranges, counts, distinctness, sortedness, connectivity or other structural guarantees, the total
+input size (bytes, lines, the sum of n). That a solution does not crash on an input proves nothing: solutions
+silently accept invalid data. Only inputs for which the statement prescribes a special output (contradictory
+or inconsistent data, "impossible", -1, NO) are VALID although they look wrong.
 For each input, find the exact sentence of the statement that it violates. If there is such a sentence, keep
 that check and answer with the same code unchanged. Otherwise remove the check so that the input is accepted.
 Answer with the full code in one ```python block."""
+
+
+def input_valid(p: Problem, inp: str) -> str:
+    """An independent second opinion before the validator is loosened (no "your validator is too strict" framing)."""
+    return f"""{_statement(p)}
+## Question
+Input:
+```
+{inp.rstrip()}
+```
+Is this input VALID for the problem above? List every constraint and guarantee the statement gives for the
+input (format, types such as integers, ranges, counts, distinctness, structural guarantees) and check each one
+against this input, one short line per constraint (do not solve the problem). Data for which the statement
+prescribes a special output (contradictory or inconsistent data, "impossible", -1, 0, NO) is VALID input: the
+statement expects it. Then end with JSON: {{"valid": true or false, "violated": "<the violated
+constraint quoted from the statement, or empty>"}}"""
 
 
 def validator_speed(error: str, size: int) -> str:
@@ -347,6 +366,45 @@ FOCUS = {
         "Aim clearly above the TLE threshold given in the limits (at least 1.5x it) with the REFERENCE "
         "comfortably below its time limit. The harness measures both solutions: never invent timings."
     ),
+    "mle": (
+        "OBJECTIVE: valid inputs on which the WRONG solution exceeds the MEMORY limit while the REFERENCE stays "
+        "well within it. The wrong solution may well print correct answers: look for WASTED MEMORY, not for a "
+        "logic bug.\n"
+        "Step 1. Memory inventory. For every structure of the WRONG solution (lists, arrays, dicts, sets, DP "
+        "tables, queues, stacks, strings, caches, the recursion stack) write its size as a formula of the input "
+        "parameters and multiply by the cost of one element:\n"
+        "- Python: int 28 bytes (small ints -5..256 are shared), a list slot 8 bytes plus the object it points "
+        "to, tuple 40+8k, dict ~100 bytes per key, set ~60 bytes per element, str 49 bytes + length, every inner "
+        "list of a list of lists 56+ bytes, a recursion frame ~500 bytes;\n"
+        "- C++: int 4, long long 8, a pointer 8, vector 24 bytes of header, a map/set node ~48 bytes, an "
+        "unordered_map node ~40 bytes plus buckets, a recursion frame 50-200 bytes.\n"
+        "Plug in the maximum allowed values and compare with the REFERENCE. Drop the structures that are just "
+        "as large in the reference.\n"
+        "Step 2. Classic sources of blow-up:\n"
+        "- an array or table sized n*n or by the VALUE RANGE ([0]*(max_value+1), vector<int>(maxA)) where the "
+        "reference uses n or a dict;\n"
+        "- DP over all states without dropping old layers; storing all paths, subsets, pairs or intermediate "
+        "results;\n"
+        "- copies inside recursion or loops (path + [v], slicing, list(s), string concatenation that keeps every "
+        "version);\n"
+        "- unbounded memoization (lru_cache(None), a dict cache) over many DISTINCT keys;\n"
+        "- BFS/DFS that pushes a vertex many times (no visited mark when pushing): the queue grows with the "
+        "number of paths;\n"
+        "- an adjacency matrix instead of lists; building the whole output as many small strings; reading the "
+        "whole input into lists of str and then into lists of int at the same time;\n"
+        "- recursion depth n (each frame keeps its locals alive).\n"
+        "Step 3. Make the input reach the expensive structure and keep it growing: avoid early exits; make cache "
+        "keys distinct so the cache does not collapse; if the size depends on a value, use the maximum value; "
+        "if it depends on the number of distinct elements, make them all distinct.\n"
+        "Step 4. Count the bytes at the maximum, in a comment (e.g. a 5000x5000 table of Python lists: 25e6 "
+        "slots * 8 bytes = 200 MB plus the int objects). Aim at 1.5x the memory limit or more, since the judge's "
+        "base usage differs. Respect ALL constraints at once, including the input size limit, and make sure the "
+        "memory is allocated early enough: a solution that runs out of time first is no memory hack.\n"
+        "Step 5. Use the measured previous attempts: each line shows the peak memory of both solutions, the "
+        "memory per 100 KB of input and an estimate at the maximum input size. If memory grows with the input, "
+        "scale the same idea to the maximum; if it does not grow, look for another structure. A crash with "
+        "MLE or MemoryError means the idea works: strengthen it."
+    ),
     "edge": (
         "Focus on BOUNDARIES: minimal and maximal sizes, values at the limits of every range, integer "
         "overflow (int32 2^31-1, int64 2^63-1), zero/one/equal elements, empty answers, special cases "
@@ -441,6 +499,15 @@ runtime). Build large inputs with loops or joins, never long literals; tests() m
 seconds. Every input must satisfy all constraints exactly. Do not repeat inputs listed in the previous attempts.
 """
 
+# The memory round: the analysis also goes into comments, the measured growth needs the same idea at several sizes.
+MLE_ANSWER = """Answer with ONLY one ```python code block and no prose outside it: write your analysis as short
+comments. Define `tests() -> list[str]` returning 5 to 15 distinct VALID inputs, the strongest first; give the
+best idea also at about a quarter and a half of the maximum size so the growth of the memory can be measured.
+Above each input put a one-line comment: the structure that grows and its estimated size in bytes (not a made-up
+measurement). Build large inputs with loops or joins, never long literals; tests() must finish within a few
+seconds. Every input must satisfy all constraints exactly. Do not repeat inputs listed in the previous attempts.
+"""
+
 
 def targeted(p: Problem, wrong: Solution, focus: str, tle_limit: float, history: str, wa_ok: bool = True,
              input_bytes: int | None = None, analysis: str = "") -> str:
@@ -454,7 +521,7 @@ def targeted(p: Problem, wrong: Solution, focus: str, tle_limit: float, history:
 ## Task
 {_focus(focus)}
 {_py_hint() if wrong.lang == "py" else ""}{_verdict_note(wa_ok)}
-{TLE_ANSWER if focus == "tle" else ANSWER}"""
+{TLE_ANSWER if focus == "tle" else MLE_ANSWER if focus == "mle" else ANSWER}"""
 
 
 def targeted_generator(p: Problem, wrong: Solution, tle_limit: float, history: str, wa_ok: bool = True,

@@ -313,6 +313,9 @@ class Context:
         self.validator_disputed = False
         self.validator_tightened = False
         self._baselines: dict[str, tuple[float, float]] = {}  # wrong -> (its cpu, reference cpu) on the smallest sample
+        self._mem_base: dict[str, float] = {}  # wrong -> its peak memory (MiB) on the smallest sample
+        self._mem_peak: dict[str, tuple[float, float]] = {}  # wrong -> (most MiB above the reference, its highest
+        # peak MiB among the tests where it used MLE_SUSPECT_RATIO times the reference's memory)
         # Set by the orchestrator once this run has tried (and possibly failed) to get a validator / checker.
         self.validator_settled = False
         self.checker_settled = False
@@ -440,7 +443,25 @@ class Context:
         elif outcome.status == "PASSED":
             self.probe_ub(wrong, test, outcome, strategy, trusted=trusted)
         self.note_slow(wrong, test, outcome, strategy)
+        self.note_memory(wrong, test, outcome)
         return outcome
+
+    def note_memory(self, wrong: Solution, test: str, o: Outcome) -> None:
+        """Remember how much more memory than the reference `wrong` has used on a valid test: the memory round
+        is worth its tokens only for solutions whose memory visibly grows."""
+        if o.status != "PASSED" or not o.rss:
+            return
+        ref = self.judge.expected(test)  # cached: it ran before the wrong solution
+        excess = o.rss - ref.max_rss_mb
+        heavy = o.rss if o.rss >= MLE_SUSPECT_RATIO * ref.max_rss_mb else 0.0  # a big input alone is no signal
+        with self._lock:
+            old = self._mem_peak.get(wrong.name, (0.0, 0.0))
+            self._mem_peak[wrong.name] = (max(old[0], excess), max(old[1], heavy))
+
+    def memory_suspect(self, wrong: Solution) -> bool:
+        with self._lock:
+            excess, peak = self._mem_peak.get(wrong.name, (0.0, 0.0))
+        return excess >= MLE_SUSPECT_EXCESS_MB or peak >= MLE_SUSPECT_SHARE * self.p.memory_mb
 
     def add_corpus(self, test: str) -> None:
         """Keep a reservoir sample of valid tests (up to 300 small, 6 large ones) for coverage hints."""
@@ -998,7 +1019,9 @@ def dispute_validator(ctx: Context, wrong: Solution, rejected: list[tuple[str, s
         return []
     cases = []
     # An input the server cannot even accept is not the validator's mistake; filter before bounding the runs.
-    cands = [(t, e) for t, e in rejected if not e.startswith(INPUT_TOO_LARGE) and not ctx.is_rejected(wrong, t)]
+    # Only inputs small enough for the model to check in full (see input_confirmed below).
+    cands = [(t, e) for t, e in rejected if not e.startswith(INPUT_TOO_LARGE) and not ctx.is_rejected(wrong, t)
+             and len(t) <= DISPUTE_MAX_CHARS]
     for test, err in cands[:8]:
         if len(cases) >= 3:
             break
@@ -1023,7 +1046,15 @@ def dispute_validator(ctx: Context, wrong: Solution, rejected: list[tuple[str, s
         return []
     items = call(new, "validate", {"tests": [t for t, _ in cases]}, budget=60)
     accepted = [t for (t, _), it in zip(cases, items) if it.error is None]
-    ctx.event("validator_dispute", wrong=wrong.name, disputed=len(cases), accepted=len(accepted))
+    # A loosened validator throws real constraints away (1.5 where the statement says integers): every input it
+    # now accepts needs a separate yes from the model, asked without the "too strict" framing.
+    confirmed = [t for t in accepted if input_confirmed(ctx, t)]
+    ctx.event("validator_dispute", wrong=wrong.name, disputed=len(cases), accepted=len(accepted),
+              confirmed=len(confirmed))
+    if len(confirmed) < len(accepted):
+        ctx.log(f"validator dispute ({wrong.name}): an independent check found accepted input(s) invalid, "
+                "the validator stays as it was")
+        return []
     if not accepted:
         ctx.log(f"validator dispute ({wrong.name}): the model kept its checks")
         return []
@@ -1034,6 +1065,22 @@ def dispute_validator(ctx: Context, wrong: Solution, rejected: list[tuple[str, s
     ctx.log(f"validator dispute ({wrong.name}): {len(accepted)} rejected input(s) are valid after all, "
             "validator replaced")
     return accepted
+
+
+DISPUTE_MAX_CHARS = 3000
+
+
+def input_confirmed(ctx: Context, test: str) -> bool:
+    """The model's yes/no on whether `test` satisfies every input constraint of the statement (no = also on errors)."""
+    try:
+        text = ctx.llm.chat(prompts.msgs(prompts.input_valid(ctx.p, test)), kind="input-valid", tag=ctx.p.id,
+                            temperature=0.0, max_tokens=3000)
+    except LLMError as exc:
+        ctx.event("llm_error", kind="input-valid", error=str(exc)[:300])
+        return False
+    ok = json_bool(text, "valid") is True
+    ctx.event("input_valid", valid=ok, answer=text[-300:])
+    return ok
 
 
 def revalidate_found(ctx: Context) -> None:
@@ -1336,6 +1383,7 @@ def _stress_batch(ctx: Context, pool: ThreadPoolExecutor, batch: list[str], aliv
                 failures.setdefault(w.name, []).append((test, o))
             else:
                 ctx.note_slow(w, test, o, f"{label}:{size}")
+                ctx.note_memory(w, test, o)
     for w in alive:
         # Cheap verdicts first; at most one TLE confirmation (it needs the machine alone) per batch.
         cands = sorted(failures.get(w.name, []), key=lambda x: (x[1].verdict == "TLE", len(x[0])))
@@ -1374,13 +1422,22 @@ def baseline(ctx: Context, wrong: Solution) -> tuple[float, float]:
         run = ctx.judge._run_wrong(wrong, samples[0])
         if ref.ok and run.verdict == "OK":
             result = (run.cpu, ref.cpu)
+            with ctx._lock:
+                ctx._mem_base[wrong.name] = run.max_rss_mb
     with ctx._lock:
         ctx._baselines[wrong.name] = result
     return result
 
 
+def memory_base(ctx: Context, wrong: Solution) -> float:
+    """Peak memory (MiB) of the wrong solution on the smallest sample, 0 if unknown; measured by baseline()."""
+    baseline(ctx, wrong)
+    with ctx._lock:
+        return ctx._mem_base.get(wrong.name, 0.0)
+
+
 def _resources(o: Outcome, ref: RunResult | None, limit: float, base: tuple[float, float] = (0.0, 0.0),
-               size: int = 0, input_limit: int | None = None) -> str:
+               size: int = 0, input_limit: int | None = None, mem: tuple[int, float] = (0, 0.0)) -> str:
     """Time and memory of the wrong solution next to the reference, with the fixed start-up cost taken out, so
     the model sees which part of the time its input controls and whether scaling that input can pass the
     threshold."""
@@ -1403,19 +1460,34 @@ def _resources(o: Outcome, ref: RunResult | None, limit: float, base: tuple[floa
         if estimate > limit:
             hot.append(f"at this rate an input of the maximum size ({input_limit} bytes) would take about "
                        f"{estimate:.1f}s if the other constraints allow it")
+    mem_limit, mem_base = mem
     if o.rss and ref.max_rss_mb:
-        text += f", memory {o.rss:.0f}MB vs {ref.max_rss_mb:.0f}MB"
+        text += f", memory {o.rss:.0f}MB vs reference {ref.max_rss_mb:.0f}MB"
+        var_m = max(0.0, o.rss - mem_base) if mem_base else 0.0
+        if var_m >= 5 and size >= 1000:
+            text += (f" ({mem_base:.0f}MB of it on the smallest sample, ~{var_m * 100000 / size:.0f}MB per 100 KB "
+                     "of such input)")
         if o.rss >= 20 and o.rss >= 3 * ref.max_rss_mb:
-            hot.append(f"memory x{o.rss / ref.max_rss_mb:.0f}")
+            hot.append(f"memory x{o.rss / ref.max_rss_mb:.0f} the reference's")
+        if mem_limit and o.rss >= 0.5 * mem_limit:
+            hot.append(f"memory at {100 * o.rss / mem_limit:.0f}% of the limit")
+        if mem_limit and input_limit and 1000 <= size < input_limit // 2 and var_m >= 5:
+            estimate = mem_base + var_m * input_limit / size
+            if estimate > mem_limit:
+                hot.append(f"if memory grows linearly, an input of the maximum size ({input_limit} bytes) would "
+                           f"need about {estimate:.0f}MB")
     if hot:
-        text += f" — {'; '.join(hot)} (TLE threshold {limit:g}s): SCALE THIS IDEA UP"
+        limits = f"TLE threshold {limit:g}s" + (f", memory limit {mem_limit} MiB" if mem_limit else "")
+        text += f" — {'; '.join(hot)} ({limits}): SCALE THIS IDEA UP"
     return text
 
 
 def _history_line(i: int, test: str, o: Outcome, has_validator: bool, ref: RunResult | None = None,
-                  limit: float = 0.0, base: tuple[float, float] = (0.0, 0.0), input_limit: int | None = None) -> str:
+                  limit: float = 0.0, base: tuple[float, float] = (0.0, 0.0), input_limit: int | None = None,
+                  mem: tuple[int, float] = (0, 0.0)) -> str:
     if o.status == "PASSED":
-        res = f"did NOT break it ({o.detail}; {_resources(o, ref, limit, base, len(test.encode()), input_limit)})"
+        res = (f"did NOT break it ({o.detail}; "
+               f"{_resources(o, ref, limit, base, len(test.encode()), input_limit, mem)})")
     elif o.status == "INVALID":
         res = f"INVALID input: {o.detail[:300]}"
     elif o.status == "UNVERIFIABLE":
@@ -1433,7 +1505,11 @@ def _history_line(i: int, test: str, o: Outcome, has_validator: bool, ref: RunRe
     return f"- test {i}: `{_head(test)}` -> {res}"
 
 
-FOCUS_ORDER = ["general", "edge", "tle", "gen", "rethink", "general", "gen"]
+FOCUS_ORDER = ["general", "edge", "tle", "mle", "gen", "rethink", "general", "gen"]
+# "mle" runs only for a wrong solution whose memory visibly grows on some valid test (or via `run --focus mle`)
+MLE_SUSPECT_EXCESS_MB = 32
+MLE_SUSPECT_SHARE = 0.25  # ... or whose peak reached this share of the memory limit
+MLE_SUSPECT_RATIO = 1.5   # ... while being this many times the reference's
 EXTRA_FOCUSES = ("exhaustive", "deep")  # for stubborn pairs: `run --focus exhaustive,deep`
 
 
@@ -1462,7 +1538,8 @@ def targeted(ctx: Context, wrong: Solution) -> None:
             return
         maybe_repair_validator(ctx)
         maybe_tighten_validator(ctx)
-        focus = custom[(rnd - start) % len(custom)] if custom else FOCUS_ORDER[rnd % len(FOCUS_ORDER)]
+        order = FOCUS_ORDER if ctx.memory_suspect(wrong) else [f for f in FOCUS_ORDER if f != "mle"]
+        focus = custom[(rnd - start) % len(custom)] if custom else order[rnd % len(order)]
         hist = "\n".join(history[-15:]) + ctx.coverage_hint(wrong)  # never-executed lines of `wrong`, if any
         temp = min(0.9, 0.3 + 0.1 * rnd)
         wa_ok = ctx.judge.wa_trusted
@@ -1562,8 +1639,9 @@ def targeted(ctx: Context, wrong: Solution) -> None:
             o = ctx.try_break(wrong, test, f"targeted-{focus}-r{rnd}", already_valid=True)
             ref = ctx.judge.expected(test) if o.status == "PASSED" else None  # cached: no extra run
             base = baseline(ctx, wrong) if ref is not None else (0.0, 0.0)
+            mem = (ctx.p.memory_mb, memory_base(ctx, wrong)) if ref is not None else (0, 0.0)
             history.append(_history_line(len(history) + 1, test, o, ctx.judge.validator is not None, ref,
-                                         ctx.judge.tle_limit(wrong.name), base, ctx.judge.max_input()))
+                                         ctx.judge.tle_limit(wrong.name), base, ctx.judge.max_input(), mem))
             if wrong not in ctx.remaining():
                 break
         # Tests written for this wrong solution often break its siblings too (no extra tokens).
