@@ -102,6 +102,12 @@ def cmd_run(args) -> None:
         if unknown:
             sys.exit(f"unknown --focus {unknown}; known: {sorted(set(FOCUS_ORDER) | set(EXTRA_FOCUSES))}")
         SETTINGS.focus_order = ",".join(kinds)
+    if args.time_budget:
+        from .orchestrator import run_budgeted
+        run_budgeted(_problems(args), _duration(args.time_budget), grace=args.grace, submit=args.submit,
+                     quick_pass=not args.no_quick_pass, run_id=args.run_id, fresh_assets=args.fresh_assets,
+                     force=args.force)
+        return
     run_all(_problems(args), run_id=args.run_id, force=args.force, submit=args.submit,
             fresh_assets=args.fresh_assets)
 
@@ -292,7 +298,8 @@ def main() -> None:
         argv, passthrough = argv[:k + 1], argv[k + 1:]
 
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--problems", default=argparse.SUPPRESS, help="directory with problem folders")
+    common.add_argument("--problems", default=argparse.SUPPRESS,
+                        help="a folder of problems, one problem folder or a .zip archive (several: comma-separated)")
     common.add_argument("--only", default=argparse.SUPPRESS, help="comma-separated problem ids, e.g. 1,5,10")
     common.add_argument("--pairs", default=argparse.SUPPRESS, help="comma-separated wrong solutions, e.g. 3-2,7-5")
     common.add_argument("--not-hacked", default=argparse.SUPPRESS,
@@ -320,6 +327,12 @@ def main() -> None:
                                    "exhaustive (complete enumeration of small inputs), deep (analysis first)")
     r.add_argument("--submit", action="store_true",
                    help="upload found tests automatically during the run (every SUBMIT_INTERVAL s)")
+    r.add_argument("--time-budget", metavar="DURATION",
+                   help="e.g. 26m, 5m, 1h30m, 1500: a quick pass over all problems, then the full pipeline; after "
+                        "that no new model requests, everything found is uploaded; the process ends by then + --grace")
+    r.add_argument("--grace", type=float, default=60.0,
+                   help="with --time-budget: seconds to finish uploads and exit after the budget (default 60)")
+    r.add_argument("--no-quick-pass", action="store_true", help="with --time-budget: no separate quick pass")
     r.set_defaults(fn=cmd_run)
 
     sb = add("submit")

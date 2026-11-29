@@ -233,6 +233,7 @@ class Outcome:
     got: str = ""        # the wrong solution's output (WA only, truncated)
     disputed: str = ""   # set when the model judged the "wrong" output acceptable
     rss: float = 0.0     # peak memory of the wrong solution, MiB (0 = not measured)
+    ub: str = ""         # only a probe build fails (Judge.ub_probe): undefined behaviour, a bet on the judge
 
     @property
     def broken(self) -> bool:
@@ -257,6 +258,8 @@ class Judge:
                 self.compile_errors[w.name] = str(exc)
         self.compile_notes = {s.name: COMPILE_NOTES[s.name] for s in [problem.correct, *problem.wrongs]
                               if s.name in COMPILE_NOTES}
+        self._probe_cmds: dict[tuple[str, str], list[str] | None] = {}
+        self._probe_lock = threading.Lock()
         self.validator: Path | None = None
         self.checker: Path | None = None
         # False for multi-answer problems without a working checker: then only RE/TLE/MLE/OLE count.
@@ -275,6 +278,45 @@ class Judge:
     def wrong_limit(self) -> float:
         """Local default: time_limit * TLE_FACTOR (used when the server does not report a threshold)."""
         return self.p.time_limit * SETTINGS.tle_factor
+
+    def _probe_cmd(self, wrong: Solution, variant: str) -> list[str] | None:
+        key = (wrong.name, variant)
+        with self._probe_lock:
+            if key in self._probe_cmds:
+                return self._probe_cmds[key]
+        try:
+            cmd: list[str] | None = executable(wrong, variant)
+        except (CompileError, OSError, ValueError):
+            cmd = None  # e.g. the checked build does not compile: no probe for this solution
+        with self._probe_lock:
+            self._probe_cmds[key] = cmd
+        return cmd
+
+    def ub_probe(self, wrong: Solution, test: str) -> str:
+        """The normal build of `wrong` passed `test`. Does a build with libstdc++ bounds checks abort, or (macOS) one
+        with the default 8 MiB stack crash? Such undefined behaviour is harmless here, but on the Linux judge reading
+        past a vector returns malloc's bookkeeping instead of zeros, and its stack may be smaller: a bet worth an
+        upload. Returns why ('' = nothing found or probing off)."""
+        if not SETTINGS.ub_probe or wrong.lang != "cpp" or wrong.name not in self.wrong_cmds:
+            return ""
+        for variant in ("checked", "stack8m"):
+            if variant == "stack8m" and not IS_MAC:
+                continue  # elsewhere the stack is what the run limits make it
+            cmd = self._probe_cmd(wrong, variant)
+            if cmd is None:
+                continue
+            with TIMING_LOCK.shared(), CPU_SLOTS:
+                res = run_cmd(cmd, test, cpu_limit=self.tle_limit(wrong.name), memory_mb=self.p.memory_mb,
+                              stack_mb=8 if variant == "stack8m" else None)
+            if res.verdict != "RE":
+                continue
+            if variant == "checked":
+                line = next((x.strip() for x in res.stderr.splitlines() if "ssert" in x), "")
+                if not line:
+                    continue  # crashed for another reason
+                return f"out-of-bounds access found by a bounds-checked build: {line[-200:]}"
+            return "crashes with an 8 MiB stack (deep recursion): fails on the judge if its stack is that small"
+        return ""
 
     def tle_limit(self, wrong_name: str) -> float:
         """CPU seconds above which a wrong solution counts as TLE: the official threshold of the pair when

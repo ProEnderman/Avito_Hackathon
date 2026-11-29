@@ -4,6 +4,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import sys
 import threading
 import time
 import traceback
@@ -15,7 +16,8 @@ from .judge import Judge
 from .llm import LLM
 from .problem import Problem
 from .strategies import (STOP, Context, build_checker, build_generator, build_validator, claim_out, load_found,
-                         load_slow, maybe_repair_validator, revalidate_found, samples, stress, targeted)
+                         load_slow, maybe_repair_validator, maybe_tighten_validator, revalidate_found, samples,
+                         stress, targeted)
 
 __all__ = ["load_found", "solve_problem", "run_all", "run_final", "summary", "print_summary"]
 
@@ -62,6 +64,7 @@ def solve_problem(p: Problem, llm: LLM, run_dir: Path, out_dir: Path, force: boo
             f"targets {[w.name for w in ctx.remaining()]}")
 
     _guard(ctx, "validator", build_validator, ctx)
+    _guard(ctx, "validator-official", maybe_tighten_validator, ctx)  # before any search: INVALID_TEST verdicts
     ctx.validator_settled = True  # an unvalidated find counts as done only after this attempt (never at startup)
     _guard(ctx, "output-kind", judge.detect_output_kind)
     _guard(ctx, "checker", build_checker, ctx)  # must exist before any WA verdict (multi-answer problems)
@@ -216,6 +219,8 @@ def run_final(problems: list[Problem], dest: Path, time_budget: float | None = N
             except Exception:  # noqa: BLE001
                 pass
             atexit._run_exitfuncs()  # temporary directories of model-written code
+            sys.stdout.flush()  # os._exit skips the buffers (a file is block-buffered)
+            sys.stderr.flush()
             os._exit(0)  # a model request may still be in flight: do not wait for it
         watchdog = threading.Timer(max(0.0, deadline + grace - time.monotonic()), hard_stop)
         watchdog.daemon = True
@@ -239,6 +244,56 @@ def run_final(problems: list[Problem], dest: Path, time_budget: float | None = N
         if watchdog is not None:
             watchdog.cancel()
         exporter.finish()
+
+
+def run_budgeted(problems: list[Problem], time_budget: float, grace: float = 60.0, submit: bool = True,
+                 quick_pass: bool = True, run_id: str | None = None, fresh_assets: bool = False,
+                 force: bool = False) -> None:
+    """A run that must end within a fixed time (the closed testing: 30 minutes for all problems). A quick pass over
+    every problem first (validator, samples, stress: the cheap counter-tests, uploaded at once), then the full
+    pipeline. After `time_budget` seconds no new model requests are sent, every stage stops at its next check and
+    everything found is uploaded; at `time_budget + grace` the process uploads what it can and exits regardless."""
+    deadline = time.monotonic() + time_budget
+    run_id = run_id or time.strftime("%Y%m%d-%H%M%S")
+    print(f"[budget] {time_budget:g}s for {len(problems)} problem(s), then up to {grace:g}s to upload and exit",
+          flush=True)
+
+    def hard_stop() -> None:
+        print("[budget] wind-down time is over: uploading what was found and exiting", flush=True)
+        if submit:
+            from .submit import submit_new
+            flush = threading.Thread(target=lambda: submit_new(SETTINGS.submit_flagged), daemon=True)
+            flush.start()
+            flush.join(timeout=max(5.0, min(45.0, grace / 2)))
+        try:
+            print_summary(problems)
+        except Exception:  # noqa: BLE001
+            pass
+        atexit._run_exitfuncs()  # temporary directories of model-written code
+        sys.stdout.flush()  # os._exit skips the buffers (a file is block-buffered)
+        sys.stderr.flush()
+        os._exit(0)  # a model request may still be in flight: do not wait for it
+
+    watchdog = threading.Timer(time_budget + grace, hard_stop)
+    watchdog.daemon = True
+    watchdog.start()
+    rounds = SETTINGS.analysis_rounds
+    try:
+        if quick_pass and rounds > 0:
+            print("[budget] pass 1/2: validator, samples and stress for every problem", flush=True)
+            SETTINGS.analysis_rounds = 0
+            try:
+                run_all(problems, run_id=f"{run_id}-quick", force=force, submit=submit, fresh_assets=fresh_assets,
+                        deadline=deadline)
+            finally:
+                SETTINGS.analysis_rounds = rounds
+            fresh_assets = False  # the full pass reuses the validator and generators the quick pass verified
+        if time.monotonic() < deadline:
+            if quick_pass and rounds > 0:
+                print("[budget] pass 2/2: the full pipeline for the pairs still open", flush=True)
+            run_all(problems, run_id=run_id, force=force, submit=submit, fresh_assets=fresh_assets, deadline=deadline)
+    finally:
+        watchdog.cancel()
 
 
 def summary(problems: list[Problem]) -> dict[str, dict[str, str]]:

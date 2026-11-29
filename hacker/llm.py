@@ -71,6 +71,22 @@ def _retry_after(headers) -> float | None:
         return None
 
 
+_CONTEXT_RE = re.compile(r"maximum context length (?:is|of) (\d+)", re.I)
+_PROMPT_RE = re.compile(r"(\d+) (?:tokens )?in the messages|has (\d+) input tokens|(\d+) tokens from the input", re.I)
+_MIN_COMPLETION = 1024
+
+
+def _smaller_completion(msg: str, max_tokens: int) -> int | None:
+    """max_tokens that fits after a 400 "context length" answer: vLLM/SGLang state the context and the prompt size;
+    otherwise half. None if not smaller or below _MIN_COMPLETION (then the prompt itself is the problem)."""
+    ctx, prompt = _CONTEXT_RE.search(msg), _PROMPT_RE.search(msg)
+    if ctx and prompt:
+        fit = int(ctx.group(1)) - int(next(g for g in prompt.groups() if g)) - 64
+    else:
+        fit = max_tokens // 2
+    return fit if _MIN_COMPLETION <= fit < max_tokens else None
+
+
 def estimate_prompt_tokens(messages: list[dict]) -> int:
     """Conservative: the contest model averages ~3.1 characters per prompt token (2.7 at worst) in our logs."""
     return int(sum(len(str(m.get("content") or "")) for m in messages) / 2.5) + 20
@@ -85,6 +101,7 @@ class LLM:
         self._sem = threading.Semaphore(SETTINGS.llm_concurrency)
         self._seq = itertools.count(1)
         self._lock = threading.Lock()
+        self._shrink_noted = False
         self.calls = 0
         self.failed_calls = 0
         self.prompt_tokens = 0
@@ -290,15 +307,19 @@ class LLM:
         if not SETTINGS.llm_api_key:
             raise self._disable("no API key: set HACK_TOKEN (or LLM_API_KEY) in .env")
         url = SETTINGS.llm_base_url.rstrip("/") + "/chat/completions"
-        # Plain UTF-8, not \uXXXX escapes: Cyrillic statements would otherwise triple the request size (and any
-        # size-based quota reservation on the server side).
-        body = json.dumps({
-            "model": SETTINGS.llm_model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "stream": False,
-        }, ensure_ascii=False).encode("utf-8")
+
+        def make_body(limit: int) -> bytes:
+            # Plain UTF-8, not \uXXXX escapes: Cyrillic statements would otherwise triple the request size (and
+            # any size-based quota reservation on the server side).
+            return json.dumps({
+                "model": SETTINGS.llm_model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": limit,
+                "stream": False,
+            }, ensure_ascii=False).encode("utf-8")
+
+        body = make_body(max_tokens)
         headers = {"Content-Type": "application/json; charset=utf-8",
                    "Authorization": f"Bearer {SETTINGS.llm_api_key}"}
         last, charged, attempt = "?", 0, 0
@@ -337,7 +358,19 @@ class LLM:
             if kind == "fatal":
                 raise self._disable(f"LLM API refused the request ({last})")
             if kind == "error":
-                raise LLMError(last)
+                smaller = _smaller_completion(last, max_tokens) if info.get("too_long") else None
+                if smaller is None:
+                    raise LLMError(last)
+                # prompt + max_tokens exceed the server's context: a shorter answer limit still fits (a 400 is free)
+                with self._lock:
+                    first, self._shrink_noted = not self._shrink_noted, True
+                if first:
+                    print(f"[llm] prompt + max_tokens {max_tokens} do not fit the model's context on the server: "
+                          f"retrying with max_tokens {smaller} (lower LLM_LONG_MAX_TOKENS / LLM_MAX_TOKENS to avoid "
+                          f"this): {last[:200]}", flush=True)
+                max_tokens = est_out = smaller
+                body = make_body(max_tokens)
+                continue
             if kind == "pause":
                 retry_after = info.get("retry_after")
                 if retry_after is None:  # no quota / concurrency limit: retry soon; a paused API: once a minute
@@ -409,7 +442,7 @@ class LLM:
         if code == 200 and any(h in low for h in _QUOTA_HINTS):
             return "pause", info  # quota-like error body: wait; LLM_PAUSE_WAIT bounds the waiting
         if code == 400 and ("context" in low or "too long" in low or "maximum" in low):
-            return "error", dict(info, msg=f"prompt too long: {info['msg']}")
+            return "error", dict(info, msg=f"prompt too long: {info['msg']}", too_long=True)
         if code in (408, 409, 425, 503):
             return "retry", info  # rejected before processing: free to retry
         if code in (500, 502, 504, 200):

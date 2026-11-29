@@ -27,3 +27,6 @@ claude/
 
 # system archives
 dist/
+
+# contest problems: passed with --problems, never committed
+problems/

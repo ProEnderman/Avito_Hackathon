@@ -300,6 +300,72 @@ def compile_fallbacks():
     assert "avx" in COMPILE_NOTES and "c20" in COMPILE_NOTES
 
 
+@test
+def coverage_hints():
+    from hacker.runner import coverage_build, gcov_binary, uncovered_lines
+    if gcov_binary() is None:
+        print("      (no gcov: skipped)")
+        return
+    sol = _cpp("covw", "#include <bits/stdc++.h>\nint main(){long long n;std::cin>>n;\nif(n>1000000){\n"
+                       "std::cout<<n*2<<\"\\n\";\n}else{\nstd::cout<<n<<\"\\n\";\n}\n}\n")
+    build = coverage_build(sol)
+    assert build is not None, "coverage build"
+    ran, total, never = uncovered_lines(build, ["1\n", "5\n", "70\n"], cpu_limit=2.0, memory_mb=256)
+    eq(ran, 3, "tests run")
+    assert [n for n, code in never] == [4] and "n*2" in never[0][1], never
+    ran, total, never = uncovered_lines(build, ["5\n", "2000000\n"], cpu_limit=2.0, memory_mb=256)
+    eq(never, [], "every line ran: counts are reset between measurements")
+
+
+@test
+def problem_inputs():
+    import shutil
+    import zipfile
+    from hacker.problem import load_problems
+    src = ROOT / "selftest" / "problems"
+    pack = TMP / "inputs" / "pack"
+    for pid in ("t1", "t2"):
+        shutil.copytree(src / pid, pack / pid)
+    shutil.copytree(src / "t1", TMP / "inputs" / "task")  # one problem, folder named unlike its id
+    archive = TMP / "inputs" / "problems.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        for f in pack.rglob("*"):
+            z.write(f, Path("top") / f.relative_to(pack))  # an archive with a top folder
+    eq([p.id for p in load_problems(pack)], ["t1", "t2"], "a folder of problems")
+    eq([p.id for p in load_problems(archive)], ["t1", "t2"], "a .zip with a top folder")
+    eq([(p.id, p.wrongs[0].name) for p in load_problems(TMP / "inputs" / "task")], [("t1", "t1-1")], "one problem")
+    eq([p.id for p in load_problems(f"{pack / 't2'},{archive}")], ["t1", "t2"], "several, comma-separated")
+
+
+@test
+def ub_probe_builds():
+    import types
+    from hacker.judge import Judge
+    from hacker.runner import IS_MAC
+    oob = _cpp("oob", "#include <bits/stdc++.h>\nint main(){int n;std::cin>>n;std::vector<int> v(n);long long s=0;"
+                      "for(int i=0;i<=n;i++)s+=v[i];std::cout<<(s>=0)<<\"\\n\";}")
+    deep = _cpp("deep", "#include <bits/stdc++.h>\nint f(int d){volatile char b[512];b[0]=d&1;"
+                        "return d?f(d-1)+b[0]:0;}\nint main(){int n;std::cin>>n;std::cout<<(f(n)>=0)<<\"\\n\";}")
+    fine = _cpp("fine", "#include <bits/stdc++.h>\nint main(){int n;std::cin>>n;std::cout<<n<<\"\\n\";}")
+    assert executable(oob)[0] != executable(oob, "checked")[0], "a probe build never shares the cache entry"
+    eq(run_cmd(executable(oob), "5\n", cpu_limit=2.0).verdict, "OK", "the normal build passes")
+    judge = object.__new__(Judge)
+    judge.p = types.SimpleNamespace(time_limit=1.0, memory_mb=256)
+    judge.wrong_cmds = {s.name: executable(s) for s in (oob, deep, fine)}
+    judge._probe_cmds, judge._probe_lock = {}, threading.Lock()
+    assert "out-of-bounds" in judge.ub_probe(oob, "5\n"), "bounds-checked build aborts"
+    eq(judge.ub_probe(fine, "5\n"), "", "no undefined behaviour")
+    if IS_MAC:  # 30000 frames of ~600 bytes: fine with 256 MiB, too deep for 8 MiB
+        eq(run_cmd(executable(deep), "30000\n", cpu_limit=2.0).verdict, "OK", "256 MiB stack")
+        assert "8 MiB stack" in judge.ub_probe(deep, "30000\n"), "the 8 MiB stack build crashes"
+    old = SETTINGS.ub_probe
+    SETTINGS.ub_probe = False
+    try:
+        eq(judge.ub_probe(oob, "5\n"), "", "UB_PROBE=0")
+    finally:
+        SETTINGS.ub_probe = old
+
+
 # ----------------------------------------------------------------------------- helper driver
 
 @test
@@ -483,19 +549,78 @@ def official_progress_skip():
         (d / "u3-1.txt").write_bytes(raw)
         (d / "u3-1.json").write_text(json.dumps({"problem": "u3", "wrong": "u3-1", "verdict": "WA", "sha": sha}))
         old_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 900))
-        submit._save_state({"pairs": {"u3-1": {"sha": sha, "submission": "sub_x1", "time": old_time}},
+        (d / "u3-3.txt").write_bytes(b"1\n")
+        (d / "u3-3.json").write_text(json.dumps({"problem": "u3", "wrong": "u3-3", "verdict": "WA", "sha": "s3"}))
+        submit._save_state({"pairs": {"u3-1": {"sha": sha, "submission": "sub_x1", "time": old_time},
+                                      "u3-3": {"sha": "s3", "submission": "sub_x3", "time": old_time},
+                                      "u3-5": {"sha": "s5", "submission": "sub_x5", "time": old_time}},
                             "submissions": [], "failures": {}, "too_large": {}, "status": {}})
-        fake2 = {"pending_submissions": [], "results": {"u3-1": [], "u3-2": "HACKED"}}
-        submit.client = lambda *a, **k: (True, fake2)
+        fake2 = {"pending_submissions": [], "results": {"u3-1": [], "u3-2": "HACKED", "u3-3": [], "u3-5": []}}
+        statuses = {"sub_x1": (True, {"state": "RUNNING", "results": {}}),
+                    "sub_x3": (True, {"state": "DONE", "results": {"u3-3": "HACKED"}}),
+                    "sub_x5": (False, {"error": {"code": "CONNECTION_ERROR"}})}
+        asked = []
+
+        def fake_client(cmd, *args, **kw):
+            if cmd == "status":
+                asked.append(args[0])
+                return statuses[args[0]]
+            return True, fake2
+
+        submit.client = fake_client
         eq(submit.refresh_official(log=lambda m: None), {"u3-2"}, "hacked pairs")
+        assert (d / "u3-1.txt").exists() and "u3-1" not in strategies.OFFICIAL_REJECTED, "still judged: kept"
+        assert (d / "u3-3.txt").exists() and submit.load_state()["pairs"]["u3-3"]["official"] == "HACKED"
+        assert "official_failed" not in submit.load_state()["pairs"]["u3-5"], "no status: no decision"
+        statuses["sub_x1"] = (True, {"state": "DONE", "results": {"u3-1": ["INVALID_TEST", "INVALID_TEST"]}})
+        asked.clear()
+        submit.refresh_official(log=lambda m: None)
+        assert "sub_x3" not in asked, "a counted submission is not asked about again"
         assert not (d / "u3-1.txt").exists() and list((d / "rejected").glob("u3-1-*.txt")), "test archived"
         assert sha in strategies.OFFICIAL_REJECTED.get("u3-1", set()), "pair open again"
-        assert submit.load_state()["pairs"]["u3-1"]["official_failed"] is True
+        info = submit.load_state()["pairs"]["u3-1"]
+        assert info["official_failed"] is True and info["official"] == ["INVALID_TEST", "INVALID_TEST"], info
+        meta = json.loads(next((d / "rejected").glob("u3-1-*.json")).read_text(encoding="utf-8"))
+        eq(meta["official"], ["INVALID_TEST", "INVALID_TEST"], "the verdict stays with the archived test")
+        eq(strategies.official_invalid_tests(d), [raw.decode()], "INVALID_TEST: ground truth for the validator")
+        eq(strategies.official_tests(d)[0], ["1\n"], "a test counted HACKED (status) is a valid input")
         assert strategies.official_wa_mismatch(d), "a rejected WA asks for a checker on this problem"
+        # archived by older code (no verdict in the meta): the verdict comes from `sync`, never from the value the
+        # older code copied from `progress` (there a test later counted HACKED showed INVALID_TEST)
+        for name, text, sha in (("u3-4-old", "7\n", "s4"), ("u3-6-old", "9\n", "s6")):
+            (d / "rejected" / f"{name}.txt").write_text(text, encoding="utf-8")
+            (d / "rejected" / f"{name}.json").write_text(json.dumps({"wrong": name[:4], "verdict": "WA", "sha": sha}))
+        state = submit.load_state()
+        state["pairs"]["u3-4"] = {"sha": "s4", "submission": "sub_y", "official_failed": True, "official": []}
+        state["pairs"]["u3-6"] = {"sha": "s6", "submission": "sub_z", "official_failed": True,
+                                  "official": ["INVALID_TEST"]}
+        state["status"]["sub_y"] = {"response": {"state": "DONE", "results": {"u3-4": ["INVALID_TEST"]}}}
+        state["status"]["sub_z"] = {"response": {"state": "DONE", "results": {"u3-6": "HACKED"}}}
+        submit._save_state(state)
+        valid, invalid = strategies.official_tests(d)
+        eq((sorted(valid), sorted(invalid)), (["1\n", "9\n"], sorted([raw.decode(), "7\n"])), "verdicts from sync")
     finally:
         submit.client = orig
         strategies.OFFICIAL_HACKED.clear()
         strategies.OFFICIAL_REJECTED.clear()
+
+
+@test
+def official_invalid_validator():
+    from hacker import prompts, strategies
+    lax, strict = TMP / "lax_validator.py", TMP / "strict_validator.py"
+    lax.write_text("def validate(inp):\n    assert int(inp.split()[0]) >= 1\n")
+    strict.write_text("def validate(inp):\n    assert 1 <= int(inp.split()[0]) <= 5\n")
+    eq(strategies._accepts_any(lax, ["3\n", "7\n"]), True, "a lax validator accepts an officially invalid input")
+    eq(strategies._accepts_any(strict, ["7\n", "9\n"]), False, "the tightened one rejects them all")
+    eq(strategies._accepts_any(strict, []), False, "nothing to check")
+    eq([strategies.is_invalid_verdict(v) for v in (["INVALID_TEST", "INVALID_TEST"], "INVALID_TEST", "HACKED",
+                                                   [], None)], [True, True, False, False, False], "verdicts")
+    eq(strategies._rejection(strict, ["3\n"]), None, "accepts every counted input")
+    assert "7" in (strategies._rejection(strict, ["3\n", "7\n"]) or ""), "names the input it rejects"
+    text = prompts.validator_official(["5 " * 20000, "7\n"], ["3\n"])
+    assert "INVALID_TEST" in text and "7\n" in text and "ACCEPTED" in text and len(text) < 4500, len(text)
+    assert "ACCEPTED" not in prompts.validator_official(["7\n"], []), "only the sections that apply"
 
 
 # ----------------------------------------------------------------------------- LLM client vs a fake API
@@ -503,6 +628,7 @@ def official_progress_skip():
 class _FakeAPI:
     def __init__(self):
         self.plan: list = []
+        self.bodies: list = []  # request JSON bodies, in order
         self.requests = 0
         api = self
 
@@ -511,7 +637,7 @@ class _FakeAPI:
                 pass
 
             def do_POST(self):
-                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                api.bodies.append(json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}"))
                 api.requests += 1
                 step = api.plan.pop(0) if api.plan else ("ok", "default")
                 if step[0] == "incomplete":
@@ -549,7 +675,7 @@ class _FakeAPI:
         SETTINGS.llm_timeout = 5
 
     def run(self, plan, **kw):
-        self.plan, self.requests = list(plan), 0
+        self.plan, self.requests, self.bodies = list(plan), 0, []
         llm = LLM()
         llm.backoff_scale = 0.001
         try:
@@ -574,8 +700,8 @@ def llm_client_errors():
     assert time.monotonic() - t0 >= 0.9
     llm, reply, err = api.run([("json", {"choices": None}), ("ok", "fine")])
     eq(reply, "fine", "malformed response is retried")
-    llm, reply, err = api.run([("status", 400, {"error": "maximum context length exceeded"}, {})])
-    assert isinstance(err, LLMError) and "too long" in str(err) and api.requests == 1
+    llm, reply, err = api.run([("status", 400, {"error": "maximum context length exceeded"}, {})], max_tokens=1500)
+    assert isinstance(err, LLMError) and "too long" in str(err) and api.requests == 1  # half would be < 1024
     llm, reply, err = api.run([("status", 401, {"error": "bad key"}, {})])
     assert isinstance(err, LLMUnavailable) and llm.disabled
     try:
@@ -583,6 +709,25 @@ def llm_client_errors():
         raise AssertionError("a disabled client must refuse")
     except LLMUnavailable:
         pass
+
+
+@test
+def llm_context_shrink():
+    api = _FakeAPI()
+    vllm = ("This model's maximum context length is 32768 tokens. However, you requested 40000 tokens "
+            "(23616 in the messages, 16384 in the completion). Please reduce the length of the messages or completion.")
+    llm, reply, err = api.run([("status", 400, {"error": {"message": vllm}}, {}), ("ok", "fits")], max_tokens=16384)
+    eq((reply, api.requests, llm.disabled), ("fits", 2, None), "retried with a smaller max_tokens")
+    eq([b["max_tokens"] for b in api.bodies], [16384, 32768 - 23616 - 64], "the completion budget that fits")
+    llm, reply, err = api.run([("status", 400, {"error": "maximum context length exceeded"}, {}),
+                               ("status", 400, {"error": "maximum context length exceeded"}, {}), ("ok", "half")],
+                              max_tokens=8000)
+    eq((reply, [b["max_tokens"] for b in api.bodies]), ("half", [8000, 4000, 2000]), "no numbers: halve")
+    prompt_alone = "This model's maximum context length is 32768 tokens. However, your request has 32500 input tokens."
+    llm, reply, err = api.run([("status", 400, {"error": prompt_alone}, {})], max_tokens=8000)
+    assert isinstance(err, LLMError) and "too long" in str(err) and api.requests == 1, (err, api.requests)
+    llm, reply, err = api.run([("status", 400, {"error": "invalid temperature"}, {})], max_tokens=8000)
+    assert isinstance(err, LLMError) and api.requests == 1, "other 400s are not retried"
 
 
 @test

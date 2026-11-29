@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -96,10 +97,10 @@ class Settings:
     llm_model: str = field(default_factory=lambda: _env("LLM_MODEL", "Qwen/Qwen3-Coder-Next"))
     llm_temperature: float = field(default_factory=lambda: _num("LLM_TEMPERATURE", "0.4"))
     # The API reserves quota for prompt + max_tokens while a request runs: keep it modest.
-    llm_max_tokens: int = field(default_factory=lambda: _int("LLM_MAX_TOKENS", "3000"))
+    llm_max_tokens: int = field(default_factory=lambda: _int("LLM_MAX_TOKENS", "6000"))
     # Answers that are long by nature (targeted tests, exhaustive enumerators, biased generators): with 3000-4000
     # tokens many of them were cut off and had to be written again.
-    llm_long_max_tokens: int = field(default_factory=lambda: _int("LLM_LONG_MAX_TOKENS", "8192"))
+    llm_long_max_tokens: int = field(default_factory=lambda: _int("LLM_LONG_MAX_TOKENS", "12288"))
     # Long timeout on purpose: an aborted request leaves its quota reservation charged.
     llm_timeout: float = field(default_factory=lambda: _num("LLM_TIMEOUT", "600"))
     llm_concurrency: int = field(default_factory=lambda: _int("LLM_CONCURRENCY", "4"))
@@ -112,20 +113,30 @@ class Settings:
     llm_retry_429: float = field(default_factory=lambda: _num("LLM_RETRY_429", "5"))
     # Team limits of the contest API (shown on the team page): tokens per hour and per stage, input and output.
     # The client paces itself to stay below LLM_LIMIT_MARGIN of the hourly limits and stops at the stage limits.
-    llm_input_per_hour: int = field(default_factory=lambda: _int("LLM_INPUT_PER_HOUR", "500000"))
-    llm_output_per_hour: int = field(default_factory=lambda: _int("LLM_OUTPUT_PER_HOUR", "500000"))
-    llm_input_per_stage: int = field(default_factory=lambda: _int("LLM_INPUT_PER_STAGE", "2000000"))
-    llm_output_per_stage: int = field(default_factory=lambda: _int("LLM_OUTPUT_PER_STAGE", "1000000"))
+    llm_input_per_hour: int = field(default_factory=lambda: _int("LLM_INPUT_PER_HOUR", "10000000"))
+    llm_output_per_hour: int = field(default_factory=lambda: _int("LLM_OUTPUT_PER_HOUR", "10000000"))
+    llm_input_per_stage: int = field(default_factory=lambda: _int("LLM_INPUT_PER_STAGE", "20000000"))
+    llm_output_per_stage: int = field(default_factory=lambda: _int("LLM_OUTPUT_PER_STAGE", "10000000"))
     llm_limit_margin: float = field(default_factory=lambda: _num("LLM_LIMIT_MARGIN", "0.9"))
 
     # --- contest client (vendor/client.py, official) ---
     client_py: Path = field(default_factory=lambda: Path(_env("CLIENT_PY", str(ROOT / "vendor" / "client.py"))))
-    submit_interval: float = field(default_factory=lambda: _num("SUBMIT_INTERVAL", "60"))
+    submit_interval: float = field(default_factory=lambda: _num("SUBMIT_INTERVAL", "30"))
     # Also auto-submit flagged finds (~ platform risk, u/! uncertain WA, ? unvalidated or flaky). The organizers
     # confirmed there is no penalty for a failed hack, and a test the judge does not accept reopens the pair.
     submit_flagged: bool = field(default_factory=lambda: _env("SUBMIT_FLAGGED", "1").strip().lower()
                                  in ("1", "true", "yes", "on"))
     submit_max_bytes: int = field(default_factory=lambda: _int("SUBMIT_MAX_BYTES", str(14 * 1024 * 1024)))
+    # Targeted rounds tell the model which lines of a wrong C++ solution never ran on our tests (gcov): the bug
+    # most likely hides behind them. 0 = off.
+    coverage_hints: bool = field(default_factory=lambda: _env("COVERAGE_HINTS", "1").strip().lower()
+                                 in ("1", "true", "yes", "on"))
+    # Tests a wrong C++ solution passes are also run on probe builds (libstdc++ bounds checks; on macOS the default
+    # 8 MiB stack): undefined behaviour found there is recorded as a flagged find (Judge.ub_probe). On by default
+    # only on macOS, whose heap layout hides what the Linux judge shows; on a Linux machine like the judge's the
+    # normal build already behaves as there.
+    ub_probe: bool = field(default_factory=lambda: _env("UB_PROBE", "1" if sys.platform == "darwin" else "0")
+                           .strip().lower() in ("1", "true", "yes", "on"))
     # Upload limits announced by the organizers: 10 MB for one test file, 15 MB for a ZIP, 20 MB for a ZIP after
     # unpacking. Tests above MAX_TEST_BYTES are treated as invalid, so the model is told to make them smaller.
     max_test_bytes: int = field(default_factory=lambda: _int("MAX_TEST_BYTES", "10000000"))
@@ -133,7 +144,7 @@ class Settings:
 
     # --- toolchain ---
     cxx: str = field(default_factory=lambda: _env("CXX", _find_cxx()))
-    cxx_flags: str = field(default_factory=lambda: _env("CXX_FLAGS", "-O2 -std=c++17"))
+    cxx_flags: str = field(default_factory=lambda: _env("CXX_FLAGS", "-std=c++17 -O2 -pipe"))
     python: str = field(default_factory=lambda: _env("SOLUTION_PYTHON", "python3"))
     # Python solutions run with this int<->str digit limit (PYTHONINTMAXSTRDIGITS). Python 3.11+ limits int(str)
     # to 4300 digits by default, but the contest judge runs without that limit (it rejected every such RE), so
@@ -151,7 +162,7 @@ class Settings:
 
     # --- search budgets ---
     workers: int = field(default_factory=lambda: _int("WORKERS", str(max(2, (os.cpu_count() or 4) - 2))))
-    problem_workers: int = field(default_factory=lambda: _int("PROBLEM_WORKERS", "4"))
+    problem_workers: int = field(default_factory=lambda: _int("PROBLEM_WORKERS", "5"))
     stress_seconds: float = field(default_factory=lambda: _num("STRESS_SECONDS", "60"))
     analysis_rounds: int = field(default_factory=lambda: _int("ANALYSIS_ROUNDS", "5"))
     # Comma-separated round kinds for this run (e.g. "exhaustive,deep"); empty = the default cycle.

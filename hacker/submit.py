@@ -172,43 +172,104 @@ def refresh_limits(log=print) -> dict[str, tuple[float, float]] | None:
     return limits
 
 
-FAILED_AFTER_SECONDS = 300  # a submission older than this, no longer pending and not HACKED has failed
+FAILED_AFTER_SECONDS = 300  # a fresher submission is not asked about yet
+STATUS_CALLS_PER_CHECK = 10
+
+
+def _judged_verdict(status: object, pair: str) -> tuple[bool, object]:
+    """(judged, verdict of `pair`) from a `status` answer: judged only once its state is DONE."""
+    if not isinstance(status, dict) or str(status.get("state", "")).upper() != "DONE":
+        return False, None
+    results = status.get("results")
+    return True, (results.get(pair) if isinstance(results, dict) else None)
+
+
+def verdict_text(verdict: object) -> str:
+    if isinstance(verdict, list):
+        return ", ".join(sorted({str(v) for v in verdict})) or "no verdict"
+    return str(verdict) if verdict else "no verdict"
+
+
+def official_verdict(pair: str, sha: str, state: dict | None = None) -> object:
+    """The official verdict of our latest submitted test for `pair` if it is `sha` and its submission was judged
+    (DONE): from `sync` or recorded from `status` by the progress check. Values the older code took from `progress`
+    are not used: a pair's list there is not the verdict of our test (a test later counted HACKED showed INVALID_TEST)."""
+    if state is None:
+        try:
+            state = load_state()
+        except Exception:  # noqa: BLE001 - only a hint
+            return None
+    info = state.get("pairs", {}).get(pair) or {}
+    if not sha or info.get("sha") != sha:
+        return None
+    resp = (state.get("status", {}).get(info.get("submission") or "") or {}).get("response")
+    judged, verdict = _judged_verdict(resp, pair)
+    if judged:
+        return verdict
+    return info.get("official") if info.get("official_source") == "status" else None
 
 
 def _detect_failed(data: dict, results: dict, log=print) -> None:
-    """Our submitted test for a pair was checked, but the pair is not HACKED: the official judge did not accept
-    it (invalid input or verdict not reproduced). Archive the test and open the pair again."""
+    """Our submitted test for a pair was judged (the submission's status is DONE) but did not hack it: the
+    official judge did not accept it (e.g. INVALID_TEST, or the verdict did not reproduce). Archive the test with
+    the verdict and open the pair again. Judging can take ~20 minutes, and a submission being judged is not always
+    listed as pending: only the status of the submission decides, never the elapsed time alone."""
     from .strategies import OFFICIAL_REJECTED, archive_pair
     pending = pending_ids(data)
+    candidates: dict[str, list[str]] = {}
     with _exclusive():
         state = load_state()
-        changed = False
         for pair, info in state["pairs"].items():
             if info.get("official_failed"):
                 OFFICIAL_REJECTED.setdefault(pair, set()).add(info.get("sha", ""))
                 continue
-            if pair not in results or results[pair] == "HACKED" or not info.get("submission"):
-                continue
-            if info["submission"] in pending:
+            sid = info.get("submission")
+            if (pair not in results or results[pair] == "HACKED" or not sid or sid in pending
+                    or info.get("official") == "HACKED"):
                 continue
             try:
                 age = time.time() - time.mktime(time.strptime(info.get("time", ""), "%Y-%m-%d %H:%M:%S"))
             except (ValueError, OverflowError):
                 continue
-            if age < FAILED_AFTER_SECONDS:
-                continue
-            info["official_failed"] = True
-            info["official"] = results[pair]
-            changed = True
-            OFFICIAL_REJECTED.setdefault(pair, set()).add(info.get("sha", ""))
-            meta = SETTINGS.out_dir / pair.rsplit("-", 1)[0] / f"{pair}.json"
-            try:
-                stored = json.loads(meta.read_text(encoding="utf-8")).get("sha")
-            except (OSError, ValueError, AttributeError):
-                stored = None
-            moved = archive_pair(SETTINGS.out_dir, pair, "official verdict") if stored == info.get("sha") else []
-            log(f"[progress] the official judge did not accept our test for {pair}"
-                + (" (archived)" if moved else "") + ": the pair is attacked again")
+            if age >= FAILED_AFTER_SECONDS:
+                candidates.setdefault(sid, []).append(pair)
+    statuses = {}
+    for sid in list(candidates)[:STATUS_CALLS_PER_CHECK]:  # network calls outside the lock
+        ok, status = client("status", sid, timeout=60)
+        if ok and isinstance(status, dict):
+            statuses[sid] = status
+    if not statuses:
+        return
+    with _exclusive():
+        state = load_state()
+        changed = False
+        for sid, status in statuses.items():
+            for pair in candidates[sid]:
+                info = state["pairs"].get(pair)
+                if (not info or info.get("submission") != sid or info.get("official_failed")
+                        or info.get("official") == "HACKED"):
+                    continue  # resubmitted or decided meanwhile
+                judged, verdict = _judged_verdict(status, pair)
+                if not judged:
+                    continue  # still being judged: ask again next time
+                changed = True
+                info["official_source"] = "status"
+                if verdict == "HACKED":
+                    info["official"] = "HACKED"  # counted; progress will show it soon
+                    continue
+                info["official_failed"] = True
+                info["official"] = verdict
+                OFFICIAL_REJECTED.setdefault(pair, set()).add(info.get("sha", ""))
+                meta = SETTINGS.out_dir / pair.rsplit("-", 1)[0] / f"{pair}.json"
+                try:
+                    stored = json.loads(meta.read_text(encoding="utf-8")).get("sha")
+                except (OSError, ValueError, AttributeError):
+                    stored = None
+                text = verdict_text(verdict)
+                moved = (archive_pair(SETTINGS.out_dir, pair, f"official verdict {text}", official=verdict)
+                         if stored == info.get("sha") else [])
+                log(f"[progress] the official judge did not accept our test for {pair} ({text})"
+                    + (": archived" if moved else "") + ", the pair is attacked again")
         if changed:
             _save_state(state)
 

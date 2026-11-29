@@ -193,7 +193,7 @@ def _rss_offset_mb() -> float:
         return _rss_offset[0]
 
 
-def _wrap_with_limits(cmd: list[str], cpu_seconds: float, memory_mb: int) -> list[str]:
+def _wrap_with_limits(cmd: list[str], cpu_seconds: float, memory_mb: int, stack_mb: int | None = None) -> list[str]:
     """Apply rlimits via a tiny sh wrapper that exec()s the target (thread-safe, unlike preexec_fn).
 
     exec keeps the pid, so wait4() still reports the solution's own rusage.
@@ -202,8 +202,10 @@ def _wrap_with_limits(cmd: list[str], cpu_seconds: float, memory_mb: int) -> lis
     script = f"ulimit -t {hard_cpu} 2>/dev/null; ulimit -c 0 2>/dev/null; "
     # Output cap. Units are 512 B (dash) or 1 KiB (bash): either way the cap is a bit above OUT_CAP.
     script += f"ulimit -f {(OUT_CAP >> 9) + 64} 2>/dev/null; "
-    # Judges usually allow deep recursion; avoid false RE from a small local stack.
-    script += "ulimit -s hard 2>/dev/null || ulimit -s unlimited 2>/dev/null; "
+    if stack_mb:  # a probe of the default stack (Judge.ub_probe)
+        script += f"ulimit -s {stack_mb * 1024} 2>/dev/null; "
+    else:  # judges usually allow deep recursion; avoid false RE from a small local stack
+        script += "ulimit -s hard 2>/dev/null || ulimit -s unlimited 2>/dev/null; "
     if not IS_MAC and memory_mb:  # RLIMIT_AS is not enforced on macOS; the watchdog polls RSS there
         script += f"ulimit -v {(memory_mb + 64) * 1024 * 4} 2>/dev/null; "
     script += 'exec "$@"'
@@ -276,8 +278,10 @@ def run_cmd(
     memory_mb: int = 256,
     wall_limit: float | None = None,
     cwd: Path | None = None,
+    stack_mb: int | None = None,
 ) -> RunResult:
-    """Run `cmd` feeding `stdin`. TLE when CPU time > cpu_limit; MLE when max RSS > memory_mb."""
+    """Run `cmd` feeding `stdin`. TLE when CPU time > cpu_limit; MLE when max RSS > memory_mb. stack_mb: a stack
+    limit instead of the largest one allowed."""
     wall_limit = wall_limit if wall_limit is not None else cpu_limit * 3 + 2
     mem_kill = ((memory_mb + 32) << 20) if memory_mb else 0
     with tempfile.TemporaryFile() as fin:
@@ -288,7 +292,7 @@ def run_cmd(
         r_err, w_err = os.pipe()
         start = time.monotonic()
         try:
-            proc = _RusagePopen(_wrap_with_limits(cmd, cpu_limit, memory_mb), stdin=fin, stdout=w_out,
+            proc = _RusagePopen(_wrap_with_limits(cmd, cpu_limit, memory_mb, stack_mb), stdin=fin, stdout=w_out,
                                 stderr=w_err, cwd=cwd, start_new_session=True, env=_solution_env())
         except BaseException:
             os.close(r_out)
@@ -353,24 +357,37 @@ class CompileError(RuntimeError):
     pass
 
 
-def base_cxx_flags() -> list[str]:
+def base_cxx_flags(variant: str = "") -> list[str]:
+    """variant "" is the normal build; "checked" adds libstdc++ bounds checks and "stack8m" keeps the default 8 MiB
+    stack: probe builds that expose undefined behaviour (see Judge.ub_probe)."""
     flags = shlex.split(SETTINGS.cxx_flags)
     if not any(f.startswith("-ffp-contract") for f in flags):
         flags.append("-ffp-contract=off")  # aarch64 GCC fuses a*b+c by default; x86-64 judges (no -mfma) do not
-    if IS_MAC:
+    if IS_MAC and variant != "stack8m":
         flags.append("-Wl,-stack_size,0x10000000")  # 256 MiB main-thread stack (macOS caps `ulimit -s` at 64 MiB)
+    if variant == "checked":
+        flags.append("-D_GLIBCXX_ASSERTIONS")  # vector/string/array operator[] out of range -> abort with a message
     return flags
 
 
-def _attempts(src: bytes) -> list[tuple[str, bytes, list[str]]]:
-    """(label, source, flags) to try in order: as is; without x86-only target pragmas; newer GNU standards."""
-    base = base_cxx_flags()
+# GCC 14+ libstdc++ implements the <bit> helpers with generic builtins that reject signed arguments, so
+# e.g. `__bit_width(long long)` stops compiling although older GCC (likely the judge's) accepts it. This macro,
+# a documented libstdc++ opt-out, brings back the older library code paths.
+_OLD_LIBSTDCXX = "-D_GLIBCXX_DO_NOT_USE_BUILTIN_TRAITS"
+
+
+def _attempts(src: bytes, variant: str = "") -> list[tuple[str, bytes, list[str]]]:
+    """(label, source, flags) to try in order: as is; without x86-only target pragmas; with the older
+    libstdc++ code paths; newer GNU standards (each also with the older code paths)."""
+    base = base_cxx_flags(variant)
     clean = _ATTR_TARGET_RE.sub(b"", _PRAGMA_TARGET_RE.sub(b"", src))
     out = [("as-is", src, base)]
     if clean != src:
         out.append(("without-target-pragma", clean, base))
+    out.append(("old-libstdc++", clean, base + [_OLD_LIBSTDCXX]))
     for std in ("gnu++17", "gnu++20", "gnu++23"):
-        out.append((std, clean, [f for f in base if not f.startswith("-std=")] + [f"-std={std}"]))
+        flags = [f for f in base if not f.startswith("-std=")] + [f"-std={std}"]
+        out += [(std, clean, flags), (f"{std} old-libstdc++", clean, flags + [_OLD_LIBSTDCXX])]
     seen, uniq = set(), []
     for label, code, flags in out:
         key = (code, tuple(flags))
@@ -385,35 +402,118 @@ def _lock_for(path: Path) -> threading.Lock:
         return _compile_locks.setdefault(path, threading.Lock())
 
 
-def executable(sol: Solution) -> list[str]:
-    """Command line that runs the solution (compiling C++ once, cached by source and flags)."""
+def executable(sol: Solution, variant: str = "") -> list[str]:
+    """Command line that runs the solution (compiling C++ once, cached by source and flags); `variant` selects a
+    probe build (base_cxx_flags)."""
     if sol.lang == "py":
         # The 4300-digit int <-> str limit is set by the environment (PY_INT_MAX_STR_DIGITS, see _solution_env).
         return [SETTINGS.python, str(sol.path)]
     if sol.lang != "cpp":
         raise ValueError(f"unsupported language: {sol.lang}")
     src = sol.path.read_bytes()
-    digest = hashlib.sha1(src + SETTINGS.cxx.encode() + " ".join(base_cxx_flags()).encode()).hexdigest()[:12]
-    binary = SETTINGS.build_dir / f"{sol.name}-{digest}"
+    flags_key = " ".join(base_cxx_flags(variant))
+    digest = hashlib.sha1(src + SETTINGS.cxx.encode() + flags_key.encode()).hexdigest()[:12]
+    binary = SETTINGS.build_dir / f"{sol.name}{'-' + variant if variant else ''}-{digest}"
     with _lock_for(binary):
         if binary.exists():
             return [str(binary)]
         SETTINGS.build_dir.mkdir(parents=True, exist_ok=True)
         errors = []
-        for label, code, flags in _attempts(src):
+        for label, code, flags in _attempts(src, variant):
             source = sol.path
             if code != src:
-                source = SETTINGS.build_dir / f"{sol.name}-{digest}-{label}.cpp"
+                source = SETTINGS.build_dir / f"{binary.name}-{label.replace(' ', '_')}.cpp"
                 source.write_bytes(code)
             tmp = binary.with_name(f"{binary.name}.tmp{os.getpid()}-{threading.get_ident()}")
             res = subprocess.run([SETTINGS.cxx, *flags, "-o", str(tmp), str(source)], capture_output=True, text=True)
             if res.returncode == 0:
                 os.replace(tmp, binary)
-                if label != "as-is":
+                if label != "as-is" and not variant:
                     COMPILE_NOTES[sol.name] = label
                 return [str(binary)]
             errors.append(f"[{label}] {res.stderr[-2000:]}")
         raise CompileError(f"{sol.name}: " + errors[0][-3000:])
+
+
+def gcov_binary() -> str | None:
+    """The gcov matching the C++ compiler (g++-15 -> gcov-15), or None."""
+    import shutil
+    cxx = SETTINGS.cxx
+    m = re.fullmatch(r"(.*?)g\+\+(-\d+)?", Path(cxx).name)
+    names = [f"{m.group(1)}gcov{m.group(2) or ''}"] if m else []
+    names.append("gcov")
+    for name in names:
+        cand = str(Path(cxx).with_name(name)) if os.sep in cxx else name
+        found = shutil.which(cand)
+        if found:
+            return found
+    return None
+
+
+def coverage_build(sol: Solution) -> tuple[Path, list[str], Path] | None:
+    """An -O0 --coverage build of a C++ solution in its own folder: (folder, command, source copy), or None."""
+    if sol.lang != "cpp" or gcov_binary() is None:
+        return None
+    src = sol.path.read_bytes()
+    folder = SETTINGS.build_dir / "cov" / f"{sol.name}-{hashlib.sha1(src + SETTINGS.cxx.encode()).hexdigest()[:12]}"
+    exe, source = folder / "prog", folder / f"{sol.name}.cpp"
+    with _lock_for(exe):
+        if exe.exists():
+            return folder, [str(exe)], source
+        folder.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(_ATTR_TARGET_RE.sub(b"", _PRAGMA_TARGET_RE.sub(b"", src)))
+        std = [f for f in shlex.split(SETTINGS.cxx_flags) if f.startswith("-std=")] or ["-std=c++17"]
+        stack = ["-Wl,-stack_size,0x10000000"] if IS_MAC else []
+        for flags in (std, std + [_OLD_LIBSTDCXX], ["-std=gnu++20", _OLD_LIBSTDCXX]):
+            res = subprocess.run([SETTINGS.cxx, "-O0", "--coverage", *flags, *stack, "-o", "prog.tmp", source.name],
+                                 cwd=folder, capture_output=True, text=True)
+            if res.returncode == 0:
+                os.replace(folder / "prog.tmp", exe)
+                return folder, [str(exe)], source
+    return None
+
+
+_GCOV_LINE = re.compile(r"^\s*([^:]+):\s*(\d+):(.*)$")
+_TRIVIAL = {"", "{", "}", "};", "else", "else {", "} else {", "} else"}
+
+
+def uncovered_lines(build: tuple[Path, list[str], Path], tests: list[str], cpu_limit: float, memory_mb: int,
+                    budget: float = 20.0) -> tuple[int, int, list[tuple[int, str]]] | None:
+    """Run the coverage build on `tests` (within `budget` seconds): (tests run, executable lines, lines never
+    executed as (line number, code)), or None."""
+    folder, cmd, source = build
+    gcov = gcov_binary()
+    if gcov is None:
+        return None
+    with _lock_for(folder / "measure"):
+        for f in list(folder.glob("*.gcda")) + list(folder.glob("*.gcov")):
+            f.unlink()
+        t0, ran = time.monotonic(), 0
+        for test in tests:
+            if time.monotonic() - t0 > budget:
+                break
+            run_cmd(cmd, test, cpu_limit=cpu_limit, memory_mb=memory_mb)
+            ran += 1
+        gcdas = list(folder.glob("*.gcda"))
+        if not ran or not gcdas:
+            return None
+        for gcda in gcdas:
+            subprocess.run([gcov, gcda.name], cwd=folder, capture_output=True, text=True, timeout=60)
+        report = folder / f"{source.name}.gcov"
+        if not report.exists():
+            return None
+        executable_lines, never = 0, []
+        for line in report.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = _GCOV_LINE.match(line)
+            if not m or m.group(2) == "0":
+                continue
+            count, code = m.group(1).strip(), m.group(3).strip()
+            if count == "-":
+                continue
+            executable_lines += 1
+            if count in ("#####", "=====") and code not in _TRIVIAL and not code.startswith("//"):
+                never.append((int(m.group(2)), code))
+        return ran, executable_lines, never
 
 
 def run_solution(sol: Solution, stdin: str, cpu_limit: float, memory_mb: int) -> RunResult:

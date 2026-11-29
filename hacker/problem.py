@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -93,6 +95,8 @@ def load_problem(directory: Path) -> Problem:
             wrongs.append(sol)
     if correct is None:
         raise FileNotFoundError(f"{directory}: no *-correct solution")
+    if correct.name.endswith("-correct") and len(correct.name) > len("-correct"):
+        pid = correct.name[:-len("-correct")]  # the id the pair names use, whatever the folder is called
 
     samples = [(i, o) for i, o in _SAMPLE_RE.findall(statement)]
     return Problem(
@@ -108,7 +112,43 @@ def load_problem(directory: Path) -> Problem:
     )
 
 
-def load_problems(root: Path, only: set[str] | None = None) -> list[Problem]:
-    dirs = [d for d in Path(root).iterdir() if d.is_dir() and (d / "statement.md").exists()]
-    dirs.sort(key=lambda d: (0, int(d.name)) if d.name.isdigit() else (1, d.name))
-    return [load_problem(d) for d in dirs if only is None or d.name in only]
+def _unzip(archive: Path) -> Path:
+    """Unpack a problem archive into a fresh temporary folder (no member may land outside it)."""
+    dest = Path(tempfile.mkdtemp(prefix=f"problems-{archive.stem}-"))
+    with zipfile.ZipFile(archive) as z:
+        for member in z.infolist():
+            target = (dest / member.filename).resolve()
+            if not str(target).startswith(str(dest.resolve())):
+                raise ValueError(f"{archive}: unsafe path in the archive: {member.filename}")
+        z.extractall(dest)
+    return dest
+
+
+def find_problem_dirs(path: Path) -> list[Path]:
+    """Problem folders (each with statement.md) given a folder of problems, one problem folder, or a .zip archive
+    of either; nested folders (e.g. an archive with a top folder) are searched up to three levels deep."""
+    path = Path(path).expanduser()
+    if path.is_file() and zipfile.is_zipfile(path):
+        path = _unzip(path)
+    if not path.is_dir():
+        raise FileNotFoundError(f"{path}: neither a folder nor a .zip archive of problems")
+    if (path / "statement.md").exists():
+        return [path]
+    for pattern in ("*/statement.md", "*/*/statement.md", "*/*/*/statement.md"):
+        found = sorted({s.parent for s in path.glob(pattern) if "__MACOSX" not in s.parts})
+        if found:
+            return found
+    return []
+
+
+def load_problems(root: Path | str, only: set[str] | None = None) -> list[Problem]:
+    """`root`: a folder of problems, one problem folder or a .zip archive; several, comma-separated."""
+    problems: dict[str, Problem] = {}
+    for part in str(root).split(","):
+        if not part.strip():
+            continue
+        for d in find_problem_dirs(Path(part.strip())):
+            p = load_problem(d)
+            if (only is None or p.id in only) and p.id not in problems:
+                problems[p.id] = p
+    return sorted(problems.values(), key=lambda p: (0, int(p.id)) if p.id.isdigit() else (1, p.id))

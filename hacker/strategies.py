@@ -21,7 +21,7 @@ from . import prompts
 from .config import SETTINGS
 from .judge import (INPUT_TOO_LARGE, TIMING_LOCK, Judge, Outcome, max_input_bytes, tokens_equal,
                     validator_failed)
-from .runner import RunResult, run_cmd
+from .runner import RunResult, coverage_build, run_cmd, uncovered_lines
 from .llm import LLM, LLMError, extract_json, extract_python, json_bool
 from .problem import Problem, Solution
 from .scripts import ScriptError, call, write_module
@@ -74,6 +74,7 @@ class Found:
     platform_risk: str = ""   # why the local verdict may not reproduce on an x86-64 Linux judge
     disputed: str = ""        # the model judged the "wrong" output acceptable: the checker may be too strict
     uncertain: str = ""       # WA although it is unknown whether the answer is unique (no checker)
+    ub: bool = False          # only a probe build failed (undefined behaviour): uploaded, but the search goes on
 
     @classmethod
     def from_dict(cls, data: dict) -> "Found":
@@ -163,11 +164,23 @@ SLOW_ALONE_RUNS = 2
 SLOW_MAX_MEASURES = 12  # per wrong solution and run
 
 
+SHOW_CODE_CHARS = 20000  # a rejected answer up to this size is shown back with its error
+
+
+def _parses(code: str) -> bool:
+    try:
+        compile(code, "<answer>", "exec")
+        return True
+    except (SyntaxError, ValueError):
+        return False
+
+
 def _why(err: str) -> str:
     """A short category of a rejection for the console (no test contents)."""
+    # "invalid input" first: the validator's own traceback (AssertionError) is quoted in that message
     for key, label in (("cut off", "answer cut off"), ("testing system accepts at most", "test too large"),
-                       ("timed out", "too slow"), ("time limit", "too slow"), ("Traceback", "python error"),
-                       ("Error", "python error"), ("invalid input", "invalid inputs"), ("already tried", "old tests"),
+                       ("invalid input", "invalid inputs"), ("timed out", "too slow"), ("time limit", "too slow"),
+                       ("Traceback", "python error"), ("Error", "python error"), ("already tried", "old tests"),
                        ("no ```python", "no code block"), ("returned no", "no tests")):
         if key in err:
             return label
@@ -200,9 +213,10 @@ def load_rejected(out_dir: Path, pid: str) -> dict[str, set[str]]:
     return rejected
 
 
-def archive_pair(out_dir: Path, pair: str, note: str) -> list[str]:
+def archive_pair(out_dir: Path, pair: str, note: str, official: object = None) -> list[str]:
     """Move the stored test of `pair` to out/<pid>/rejected/ (never used again for this pair) and tell the
-    targeted rounds about it. Returns the archived file names."""
+    targeted rounds about it; `official` (the judge's verdict) is kept in the archived meta. Returns the archived
+    file names."""
     pid = pair.rsplit("-", 1)[0]
     stamp = time.strftime("%Y%m%d-%H%M%S")
     moved, head = [], ""
@@ -215,17 +229,63 @@ def archive_pair(out_dir: Path, pair: str, note: str) -> list[str]:
             dst.parent.mkdir(parents=True, exist_ok=True)
             src.replace(dst)
             moved.append(dst.name)
+            if ext == ".json" and official is not None:
+                try:
+                    meta = json.loads(dst.read_text(encoding="utf-8"))
+                    meta["official"] = official
+                    atomic_write(dst, json.dumps(meta, ensure_ascii=False, indent=1))
+                except (OSError, ValueError, TypeError):
+                    pass
     if head:
         hist = out_dir / pid / "history" / f"{pair}.json"
+        why = ("the official validator says the input is INVALID (it breaks the input constraints)"
+               if is_invalid_verdict(official) else note)
         try:
             data = (json.loads(hist.read_text(encoding="utf-8")) if hist.exists()
                     else {"round": 0, "history": [], "tried": []})
             data["history"].append(f"- test `{head}` broke it locally but the official judge did NOT accept it "
-                                   f"({note}): find a different test")
+                                   f"({why}): find a different test")
             atomic_write(hist, json.dumps(data, ensure_ascii=False, indent=1))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
     return moved
+
+
+def is_invalid_verdict(verdict: object) -> bool:
+    """The official judge's validator rejected the input (e.g. INVALID_TEST, alone or in a list)."""
+    return bool(verdict) and "INVALID" in json.dumps(verdict, ensure_ascii=False).upper()
+
+
+def official_tests(pdir: Path) -> tuple[list[str], list[str]]:
+    """Our tests of this problem with a known official verdict (submission status DONE), current and archived:
+    (counted HACKED -> valid inputs, INVALID_TEST -> invalid inputs). Ground truth for the validator."""
+    from .submit import load_state, official_verdict
+    try:
+        state = load_state()
+    except Exception:  # noqa: BLE001 - only a hint
+        return [], []
+    valid: list[str] = []
+    invalid: list[str] = []
+    seen: set[str] = set()
+    for meta_path in sorted(pdir.glob("*.json")) + sorted((pdir / "rejected").glob("*.json")):
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict) or "wrong" not in meta or not meta.get("sha") or meta["sha"] in seen:
+                continue  # problem.json, or the same test again
+            verdict = meta.get("official")  # archived by the progress check with the status verdict
+            if verdict is None:
+                verdict = official_verdict(str(meta["wrong"]), str(meta["sha"]), state)
+            if verdict == "HACKED" or is_invalid_verdict(verdict):
+                text = meta_path.with_suffix(".txt").read_text(encoding="utf-8", errors="replace")
+                seen.add(meta["sha"])
+                (valid if verdict == "HACKED" else invalid).append(text)
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+    return valid, invalid
+
+
+def official_invalid_tests(pdir: Path) -> list[str]:
+    return official_tests(pdir)[1]
 
 
 def official_wa_mismatch(pdir: Path) -> bool:
@@ -251,6 +311,7 @@ class Context:
         self.validator_evidence: tuple[str, str] | None = None
         self.validator_repaired = False
         self.validator_disputed = False
+        self.validator_tightened = False
         self._baselines: dict[str, tuple[float, float]] = {}  # wrong -> (its cpu, reference cpu) on the smallest sample
         # Set by the orchestrator once this run has tried (and possibly failed) to get a validator / checker.
         self.validator_settled = False
@@ -265,6 +326,11 @@ class Context:
         self._slow_lock = threading.Lock()
         self._lock = threading.Lock()
         self._repair_lock = threading.Lock()
+        # A sample of valid tests (reservoir) for coverage hints: many small ones and a few large ones
+        self._corpus: dict[bool, list[str]] = {False: [], True: []}
+        self._corpus_seen: dict[bool, int] = {False: 0, True: 0}
+        self._corpus_lock = threading.Lock()
+        self._coverage: dict[str, tuple[int, str]] = {}  # wrong -> (corpus size measured, hint)
         self._events = work / "events.jsonl"
         work.mkdir(parents=True, exist_ok=True)
 
@@ -296,6 +362,8 @@ class Context:
             return False
         if redo and f.found_at < self.started and name not in self.refound:
             return False
+        if f.ub:
+            return False  # a bet on undefined behaviour is uploaded, but a real counter-test is still wanted
         if f.solid or f.platform_risk:
             return True
         # Nothing better can come out of this run only once it has FAILED to get a validator (unvalidated
@@ -326,7 +394,8 @@ class Context:
             problem=self.p.id, wrong=wrong.name, verdict=outcome.verdict, strategy=strategy,
             detail=outcome.detail[:2000], confirmed=outcome.confirmed, runs=outcome.runs,
             validated=trusted or self.judge.validator is not None, size=len(test), found_at=time.time(),
-            sha=sha1(test), platform_risk=self.judge.platform_risk(wrong, outcome.verdict),
+            sha=sha1(test), platform_risk=outcome.ub or self.judge.platform_risk(wrong, outcome.verdict),
+            ub=bool(outcome.ub),
             disputed=outcome.disputed, uncertain=uncertain,
         )
         if self.is_rejected(wrong, test):
@@ -361,13 +430,82 @@ class Context:
         if self.is_rejected(wrong, test):
             return Outcome("PASSED", detail="the official judge did not accept this test for this pair")
         outcome = self.judge.evaluate(wrong, test, already_valid=already_valid)
+        if outcome.status in ("PASSED", "BROKEN"):
+            self.add_corpus(test)
         if outcome.broken:
             outcome = self.judge.confirm(wrong, test, outcome)
             if outcome.confirmed > 0:
                 self.adjudicate(wrong, test, outcome)
                 self.record(wrong, test, outcome, strategy, trusted=trusted)
+        elif outcome.status == "PASSED":
+            self.probe_ub(wrong, test, outcome, strategy, trusted=trusted)
         self.note_slow(wrong, test, outcome, strategy)
         return outcome
+
+    def add_corpus(self, test: str) -> None:
+        """Keep a reservoir sample of valid tests (up to 300 small, 6 large ones) for coverage hints."""
+        large = len(test) > 65536
+        if large and len(test) > 5_000_000:
+            return
+        cap = 6 if large else 300
+        with self._corpus_lock:
+            self._corpus_seen[large] += 1
+            pool = self._corpus[large]
+            if len(pool) < cap:
+                pool.append(test)
+            else:
+                j = random.randrange(self._corpus_seen[large])
+                if j < cap:
+                    pool[j] = test
+
+    def coverage_hint(self, wrong: Solution) -> str:
+        """A history line for the model: which lines of `wrong` never ran on our valid tests (gcov)."""
+        if not SETTINGS.coverage_hints or wrong.lang != "cpp" or STOP.is_set():
+            return ""
+        with self._corpus_lock:
+            tests = self._corpus[False] + self._corpus[True]
+        if len(tests) < 10:
+            return ""
+        done = self._coverage.get(wrong.name)
+        if done and len(tests) < done[0] * 1.3:
+            return done[1]  # the sample has not grown much: same answer
+        try:
+            build = coverage_build(wrong)
+            res = uncovered_lines(build, tests, self.judge.tle_limit(wrong.name), self.p.memory_mb) if build else None
+        except Exception as exc:  # noqa: BLE001 - a hint only
+            self.event("coverage_error", wrong=wrong.name, error=repr(exc)[:300])
+            res = None
+        if res is None:
+            self._coverage[wrong.name] = (len(tests), "")
+            return ""
+        ran, total, never = res
+        if never:
+            shown = "\n".join(f"  line {n}: {code[:160]}" for n, code in never[:40])
+            more = f"\n  ... and {len(never) - 40} more" if len(never) > 40 else ""
+            hint = (f"\n- COVERAGE: we ran the wrong solution on {ran} of our valid tests (random, edge and earlier "
+                    f"targeted ones). These {len(never)} of its {total} code lines NEVER executed, so no test has reached "
+                    "them yet; a bug our tests miss is most likely in or behind them. Work out which input reaches "
+                    f"each and write tests that do:\n{shown}{more}")
+        else:
+            hint = (f"\n- COVERAGE: all {total} code lines of the wrong solution already ran on {ran} of our tests: "
+                    "the bug is in a condition or a value (overflow, an off-by-one bound, precision, an order of "
+                    "operations, a special combination), not in an unreached branch.")
+        self._coverage[wrong.name] = (len(tests), hint)
+        self.event("coverage", wrong=wrong.name, tests=ran, lines=total, never=len(never))
+        self.log(f"coverage of {wrong.name}: {len(never)} of {total} lines never ran on {ran} tests")
+        return hint
+
+    def probe_ub(self, wrong: Solution, test: str, passed: Outcome, strategy: str, trusted: bool = False) -> bool:
+        """`wrong` passed `test`: record it as a flagged find if a probe build shows undefined behaviour on it."""
+        prev = self.found.get(wrong.name)
+        if prev is not None and (not prev.ub or prev.size <= len(test)):
+            return False  # a real find exists, or a smaller UB one: no need to probe
+        why = self.judge.ub_probe(wrong, test)
+        if not why:
+            return False
+        o = Outcome("BROKEN", verdict="RE", detail=f"undefined behaviour: {why}", cpu=passed.cpu, confirmed=1, runs=1,
+                    ub=why)
+        return self.record(wrong, test, o, f"{strategy}:ub-probe", trusted=trusted)
 
     def note_slow(self, wrong: Solution, test: str, o: Outcome, strategy: str) -> None:
         """Keep the slowest valid test that did not break `wrong` (out/<pid>/slow/<pair>.in): a speculative TLE
@@ -476,7 +614,7 @@ class Context:
                 try:
                     text = self.llm.chat(prompts.msgs(prompts.adjudicate(
                         self.p, test, self.judge.expected(test).stdout, o.got)),
-                        kind="adjudicate", tag=self.p.id, temperature=0.0, max_tokens=800)
+                        kind="adjudicate", tag=self.p.id, temperature=0.0, max_tokens=2500)  # 800 cut most off
                     verdict = json_bool(text, "acceptable")
                 except LLMError as exc:
                     self.event("llm_error", kind="adjudicate", error=str(exc)[:300])
@@ -525,9 +663,8 @@ class Context:
                 self.event("asset_cached", kind=kind, path=str(cached))
                 return cached
             self.event("asset_cache_stale", kind=kind, error=err[:300])
-        # Input tokens are the scarce resource (hourly limit): a retry re-sends the prompt plus a short feedback
-        # section, never the previous answer (the model writes the code again: output, not input). Only a probe
-        # question ("are these inputs really valid?") shows the previous code, because the answer may be "unchanged".
+        # A retry re-sends the prompt plus a feedback section with the rejected code (up to SHOW_CODE_CHARS) and the
+        # error: the model fixes the reported mistake instead of rewriting everything and making new ones.
         feedback = ""
         fallback: Path | None = None  # passed every mandatory check; only a probe question was left open
 
@@ -551,7 +688,10 @@ class Context:
                 self.log(f"LLM error ({kind}): {exc}")
                 return keep_fallback()
             code = extract_python(text, required)
-            if code is None and getattr(text, "truncated", False):
+            truncated = getattr(text, "truncated", False)
+            if truncated and code is not None and not _parses(code):
+                code = None  # the block was cut in the middle: "answer cut off" helps more than a SyntaxError
+            if code is None and truncated:
                 err = "answer cut off at max_tokens"
                 # Keep the reasoning before the code (e.g. the hypotheses): the retry should build on it.
                 # The conclusions (e.g. the computed input budget) come at the end of the reasoning: keep the tail.
@@ -583,7 +723,7 @@ class Context:
                     if isinstance(err, SoftError):
                         fallback = path
                 ask = fix(_cap(err, 2500))
-                if isinstance(err, SoftError) and code:
+                if code and (isinstance(err, SoftError) or len(code) <= SHOW_CODE_CHARS):
                     feedback = f"\n\n## Your previous answer\n```python\n{code}\n```\n\n{ask}\n"
                 else:
                     feedback = (f"\n\n## Your previous answer was rejected (it is not shown again)\n{ask}\n"
@@ -770,6 +910,85 @@ def maybe_repair_validator(ctx: Context) -> None:
         ctx.log("validator replaced by a faster/sturdier version")
 
 
+def _acceptance(validator: Path, tests: list[str]) -> str | None:
+    """The first of these inputs the validator accepts (a crash or timeout does not count as accepting), or None."""
+    if not tests:
+        return None
+    for test, it in zip(tests, call(validator, "validate", {"tests": tests}, budget=60)):
+        if it.error is None and not it.infra:
+            return f"input `{_head(test, 80)}`"
+    return None
+
+
+def _accepts_any(validator: Path, tests: list[str]) -> bool:
+    return _acceptance(validator, tests) is not None
+
+
+def _rejection(validator: Path, tests: list[str]) -> str | None:
+    """Why the validator does not accept the first of these inputs it fails (a crash or timeout counts), or None."""
+    if not tests:
+        return None
+    for test, it in zip(tests, call(validator, "validate", {"tests": tests}, budget=60)):
+        if it.error is not None or it.infra:
+            return f"input `{_head(test, 80)}`: {str(it.error or 'crashed or timed out').strip()[-300:]}"
+    return None
+
+
+def maybe_tighten_validator(ctx: Context) -> None:
+    """Once per problem and run: the official verdicts of our tests are ground truth for the validator. An input
+    rejected as INVALID_TEST must be rejected (else the search keeps producing such inputs), an input that hacked a
+    pair must be accepted (else valid counter-tests are thrown away). If the validator disagrees (e.g. a dispute
+    loosened it, or an earlier fix was too strict), ask for one that agrees with both and accepts the samples."""
+    if ctx.judge.validator is None or STOP.is_set():
+        return
+    valid, invalid = official_tests(ctx.pdir)
+    if not valid and not invalid:
+        return
+    with ctx._repair_lock:
+        if ctx.validator_tightened:
+            return
+        ctx.validator_tightened = True
+    errs = ctx.judge.validate(invalid + valid)
+    accepted = [t for t, err in zip(invalid, errs[:len(invalid)]) if err is None]
+    refused = [t for t, err in zip(valid, errs[len(invalid):]) if err is not None]
+    if not accepted and not refused:
+        return  # the validator agrees with the official judge
+    ctx.log(f"validator disagrees with the official judge (accepts {len(accepted)} invalid input(s), rejects "
+            f"{len(refused)} counted one(s)): asking for a fix")
+    old = ctx.judge.validator.read_text(encoding="utf-8")
+    shown_invalid = accepted + [t for t in invalid if t not in accepted]  # the disagreements first (3 are shown)
+    shown_valid = refused + [t for t in valid if t not in refused]
+    prompt = (prompts.validator(ctx.p) + f"\n## Your previous validator\n```python\n{old}\n```\n\n"
+              + prompts.validator_official(shown_invalid, shown_valid))
+
+    def check(path: Path) -> str | None:
+        basic = _validator_basic(ctx, path)
+        if basic:
+            return basic
+        why = _acceptance(path, invalid)
+        if why:
+            return (f"it ACCEPTS an input that the official testing system rejected as INVALID ({why}): compare it "
+                    "with the inputs that must be accepted and check the constraint of the statement it breaks")
+        why = _rejection(path, valid)
+        if why:
+            return ("it REJECTS an input that the official testing system accepted as valid (it was used to hack a "
+                    f"solution), so a check is wrong or stricter than the statement: {why}")
+        return None
+
+    new = ctx.ask_code("validator-official", prompt, "validate", check, prompts.validator_fix, temperature=0.2)
+    if new is None:
+        ctx.log("validator: no version agreeing with the official verdicts; the old one stays")
+        return
+    ctx.judge.validator = new
+    cached = ctx._asset_cache("validator", prompts.validator(ctx.p))  # later runs reuse the tightened one
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(new, cached)
+    ctx.event("validator_official", invalid=len(invalid), valid=len(valid), fixed_invalid=len(accepted),
+              fixed_valid=len(refused), path=str(new))
+    ctx.log(f"validator fixed: it now agrees with the official verdicts ({len(invalid)} invalid input(s) rejected, "
+            f"{len(valid)} counted one(s) accepted)")
+
+
 def dispute_validator(ctx: Context, wrong: Solution, rejected: list[tuple[str, str]]) -> list[str]:
     """Once per problem: the validator rejected model tests that the reference handles and that would break
     `wrong`. An over-strict validator (e.g. one that rejects "contradictory data" the statement answers with
@@ -797,6 +1016,10 @@ def dispute_validator(ctx: Context, wrong: Solution, rejected: list[tuple[str, s
     new = ctx.ask_code("validator-dispute", prompt, "validate", lambda p: _validator_basic(ctx, p),
                        prompts.validator_fix, temperature=0.0)
     if new is None:
+        return []
+    if _accepts_any(new, official_invalid_tests(ctx.pdir)):
+        ctx.log(f"validator dispute ({wrong.name}): the revised validator accepts an input the official judge "
+                "rejected as invalid, the old one stays")
         return []
     items = call(new, "validate", {"tests": [t for t, _ in cases]}, budget=60)
     accepted = [t for (t, _), it in zip(cases, items) if it.error is None]
@@ -1095,7 +1318,12 @@ def _stress_batch(ctx: Context, pool: ThreadPoolExecutor, batch: list[str], aliv
         exp = ctx.judge.expected(test)
         if not exp.ok:
             return test, None
-        return test, ctx.judge.judge_many(alive, test, exp)
+        ctx.add_corpus(test)
+        res = ctx.judge.judge_many(alive, test, exp)
+        for w, o in zip(alive, res):  # in the pool: the probe builds run in parallel too
+            if o.status == "PASSED" and not STOP.is_set():
+                ctx.probe_ub(w, test, o, f"{label}:{size}")
+        return test, res
 
     failures: dict[str, list[tuple[str, Outcome]]] = {}
     for test, res in pool.map(run, valid):
@@ -1233,8 +1461,9 @@ def targeted(ctx: Context, wrong: Solution) -> None:
         if STOP.is_set() or wrong not in ctx.remaining():
             return
         maybe_repair_validator(ctx)
+        maybe_tighten_validator(ctx)
         focus = custom[(rnd - start) % len(custom)] if custom else FOCUS_ORDER[rnd % len(FOCUS_ORDER)]
-        hist = "\n".join(history[-15:])
+        hist = "\n".join(history[-15:]) + ctx.coverage_hint(wrong)  # never-executed lines of `wrong`, if any
         temp = min(0.9, 0.3 + 0.1 * rnd)
         wa_ok = ctx.judge.wa_trusted
         if focus == "exhaustive":

@@ -79,6 +79,37 @@ Rules:
 """
 
 
+def _shown_input(t: str, head: int = 700, tail: int = 300) -> str:
+    size, lines = len(t.encode()), t.count("\n")
+    if len(t) <= head + tail + 100:
+        return f"input of {size} bytes, {lines} lines:\n{t}"
+    return f"input of {size} bytes, {lines} lines; its beginning:\n{t[:head]}\n...\nits end:\n{t[-tail:]}"
+
+
+def _shown_inputs(tests: list[str]) -> str:
+    more = f"\n({len(tests) - 3} more such inputs not shown)" if len(tests) > 3 else ""
+    return "\n---\n".join(_shown_input(t) for t in tests[:3]) + more
+
+
+def validator_official(invalid: list[str], valid: list[str]) -> str:
+    """Both sides of the official ground truth: fixing one side alone tends to break the other."""
+    parts = []
+    if invalid:
+        parts.append("The official testing system REJECTED these inputs with the verdict INVALID_TEST: each of them "
+                     "breaks the input format or a constraint or guarantee of the statement, so the validator MUST "
+                     f"REJECT them:\n{_shown_inputs(invalid)}")
+    if valid:
+        parts.append("The official testing system ACCEPTED these inputs as valid (they were used to hack solutions), "
+                     f"so the validator MUST ACCEPT them:\n{_shown_inputs(valid)}")
+    return "\n\n".join(parts) + """
+
+Your previous validator disagrees with the official testing system on some of these inputs. Compare the inputs it
+must reject with the ones it must accept and find the exact sentence of the statement that separates them (format,
+ranges, counts, sums, distinct or sorted values, structure such as a tree or a connected graph, explicit
+guarantees). Keep every check that follows from the statement; drop or correct any check that is stricter than
+the statement. The sample inputs of the statement are valid. Answer with the full code in one ```python block."""
+
+
 def validator_fix(error: str) -> str:
     return f"""Your validator is wrong: {error}
 The official sample inputs from the statement are valid by definition. Fix the validator and answer
